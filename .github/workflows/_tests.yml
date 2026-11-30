@@ -4,7 +4,9 @@ on:
 
 jobs:
   run_unit_tests:
-    runs-on: ubuntu-latest
+    # pyjq 2.6.0 bundles legacy Oniguruma C code that fails with the newer
+    # compiler on ubuntu-latest. Match the template fix in PR #11.
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout branch
         uses: actions/checkout@v4
