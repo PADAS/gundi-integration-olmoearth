@@ -60,6 +60,9 @@ MAX_PREDICTION_WAIT = timedelta(days=3)
 # integration, let it pass with one attempt made.
 VIEWER_PUBLISH_WAIT = timedelta(hours=40)
 VIEWER_PUBLISH_ATTEMPTS = 10
+# A job sets aside at most this many events Gundi rejected. Past it the rejections
+# are no longer a few odd events, so the page is held instead.
+MAX_SET_ASIDE_PER_JOB = 20
 # How many set-aside events one activity-log entry names; more go in further entries.
 REJECTIONS_PER_LOG_ENTRY = 20
 # The action id that collection logs under in the portal.
@@ -317,7 +320,8 @@ class Monitor:
         Returns the acknowledgements and the refused events. An event Gundi refuses
         is refused again on every run and takes its page with it, so it is dropped,
         but only on evidence that the fault is the event's own: no more than half
-        of the page was refused, and Gundi accepts the rest. Otherwise this raises,
+        of the page was refused, the job is within MAX_SET_ASIDE_PER_JOB, and Gundi
+        accepts the rest. Otherwise this raises,
         box.events is untouched and the page stays whole in the outbox.
         """
         if len(rejected) * 2 > len(box.events):
@@ -328,9 +332,26 @@ class Monitor:
                 f"of prediction {job.prediction_id}; the page stays in the outbox. "
                 f"First reason: {rejected[min(rejected)]}"
             )
+        if len(job.set_aside) + len(rejected) > MAX_SET_ASIDE_PER_JOB:
+            # The half test sees one page; this one sees a fault spread thinly
+            # over many.
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} more event(s) of prediction "
+                f"{job.prediction_id}, which already has {len(job.set_aside)} set aside "
+                f"(limit {MAX_SET_ASIDE_PER_JOB}); the page stays in the outbox. "
+                f"First reason: {rejected[min(rejected)]}"
+            )
         kept = [e for index, e in enumerate(box.events) if index not in rejected]
-        # One more POST at most; a second rejection propagates and nothing is dropped.
-        acknowledgements = await self.sender.send(kept)
+        try:
+            # One more POST at most.
+            acknowledgements = await self.sender.send(kept)
+        except GundiRejectedEvents as again:
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} event(s) of a page of prediction "
+                f"{job.prediction_id}, then {len(again.rejected)} more when the rest was "
+                "sent again; the page stays in the outbox. First reasons: "
+                f"{rejected[min(rejected)]}; {again.rejected[min(again.rejected)]}"
+            ) from again
         refused = [
             {
                 "external_event_id": box.events[index]["event_details"].get("external_event_id"),
@@ -364,7 +385,9 @@ class Monitor:
                 )
             if job.include_thumbnails:
                 await self._queue_thumbnails(box.events, acknowledgements)
-        job.rejected_events += len(refused)
+        # Recorded on the job in the same save as the commit, so the events stay
+        # named even if the log entry below is never written.
+        job.set_aside += refused
         self.rejected += len(refused)
         job.offset = box.next_offset
         job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
@@ -624,7 +647,7 @@ class Monitor:
                 "prediction_id": worked_on.prediction_id,
                 "status": worked_on.status.value,
                 "offset": worked_on.offset,
-                "events_rejected_total": worked_on.rejected_events,
+                "events_rejected_total": len(worked_on.set_aside),
                 "error": worked_on.error,
             },
         }

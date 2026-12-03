@@ -910,12 +910,19 @@ async def test_nothing_is_set_aside_unless_gundi_accepts_the_rest(
     resend that fails, or is rejected again, leaves the page whole."""
     monitor = await seed(config, api, store)
     api.search_features.return_value = page([feature("f1"), feature("f2")])
-    monitor.sender.send.side_effect = [GundiRejectedEvents({1: "invalid"}), resend]
-    with pytest.raises(type(resend)):
-        await monitor.collect()
+    monitor.sender.send.side_effect = [GundiRejectedEvents({1: "no lat"}), resend]
+    if isinstance(resend, GundiRejectedEvents):
+        # Reported with both reasons, as a failure the runner does not redeliver.
+        with pytest.raises(GundiDeliveryError, match="stays in the outbox.*no lat; invalid") as raised:
+            await monitor.collect()
+        assert not isinstance(raised.value, GundiRejectedEvents)
+        assert is_retryable_failure(raised.value) is False
+    else:
+        with pytest.raises(type(resend)):
+            await monitor.collect()
     assert monitor.sender.send.await_count == 2
     assert len(store.value["outbox"]["events"]) == 2
-    assert store.value["jobs"][0]["rejected_events"] == 0
+    assert store.value["jobs"][0]["set_aside"] == []
     assert store.value["jobs"][0]["offset"] == 0
     assert not [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
     # A later run starts from the whole page again and can then finish it.
@@ -928,6 +935,51 @@ async def test_nothing_is_set_aside_unless_gundi_accepts_the_rest(
     assert len(monitor.sender.send.call_args_list[2].args[0]) == 2
     assert (result["events_sent"], result["events_rejected"]) == (1, 1)
     assert store.value["outbox"] is None
+    # The job itself names what was dropped, whatever happens to the log entry.
+    whole_page = monitor.sender.send.call_args_list[2].args[0]
+    assert store.value["jobs"][0]["set_aside"] == [
+        {
+            "external_event_id": whole_page[1]["event_details"]["external_event_id"],
+            "reason": "invalid",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_job_stops_setting_events_aside_at_its_limit(
+    config, api, store, activity_log, monkeypatch
+):
+    """A fault spread thinly over many pages passes the half test on each one."""
+    monkeypatch.setattr(monitor_module, "MAX_SET_ASIDE_PER_JOB", 2)
+    monkeypatch.setattr(monitor_module, "FEATURE_PAGE_SIZE", 4)
+    job = pending_job(config, name="job")
+    job.set_aside = [{"external_event_id": "earlier", "reason": "invalid"}]
+    monitor = await seed(config, api, store, jobs=[job])
+    api.search_features.return_value = page([feature(f"f{n}") for n in range(4)])
+    monitor.sender.send.side_effect = GundiRejectedEvents({0: "invalid", 3: "invalid"})
+    with pytest.raises(GundiDeliveryError, match="already has 1 set aside.*stays in the outbox"):
+        await monitor.collect()
+    monitor.sender.send.assert_awaited_once()
+    assert len(store.value["outbox"]["events"]) == 4
+    assert len(store.value["jobs"][0]["set_aside"]) == 1
+    # One rejection still fits under the limit.
+    monitor.sender.send.side_effect = [
+        GundiRejectedEvents({0: "invalid"}),
+        [{"object_id": f"e{n}"} for n in range(3)],
+    ]
+    api.search_features.return_value = page([])
+    result = await monitor.collect()
+    assert result["events_rejected"] == 1
+    assert result["job"]["events_rejected_total"] == 2
+
+
+@pytest.mark.asyncio
+async def test_key_lookup_failure_is_not_read_as_a_verdict_on_the_events(mocker):
+    refusal = GundiAPIError(400, json.dumps([{}, {"title": ["too long"]}]))
+    mocker.patch("app.actions.delivery.get_gundi_client", AsyncMock(side_effect=refusal))
+    with pytest.raises(GundiAPIError) as raised:
+        await GundiEventSender("integration-1").send([{"title": "one"}, {"title": "two"}])
+    assert raised.value is refusal
 
 
 @pytest.mark.asyncio
@@ -954,7 +1006,7 @@ async def test_mostly_rejected_page_stays_in_the_outbox(
     assert is_retryable_failure(raised.value) is False
     monitor.sender.send.assert_awaited_once()
     assert len(store.value["outbox"]["events"]) == len(features)
-    assert store.value["jobs"][0]["rejected_events"] == 0
+    assert store.value["jobs"][0]["set_aside"] == []
     assert store.value["jobs"][0]["offset"] == 0
     assert not [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
 

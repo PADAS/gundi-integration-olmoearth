@@ -111,8 +111,10 @@ class GundiEventSender:
         Raises GundiRejectedEvents when the answer says which events Gundi will not
         take, so the caller can set those aside instead of sending them forever.
         """
+        # Looked up outside the try: only the POST's answer speaks about the events.
+        gundi = await self._gundi()
         try:
-            response = await (await self._gundi()).post_events(data=events)
+            response = await gundi.post_events(data=events)
         except GundiAPIError as exc:
             rejected = _rejections_in_refusal(exc, len(events))
             if rejected:

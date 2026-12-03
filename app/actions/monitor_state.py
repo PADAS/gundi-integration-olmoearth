@@ -48,8 +48,10 @@ class Job(BaseModel):
     result_id: Optional[str] = None
     status: JobStatus = JobStatus.PENDING
     offset: int = 0
-    # Events Gundi refused and the monitor set aside; they were not delivered.
-    rejected_events: int = 0
+    # Events Gundi refused and the monitor set aside, as external_event_id and
+    # reason; they were not delivered. Kept here so they stay known if the
+    # activity-log entry naming them is lost.
+    set_aside: list[dict] = Field(default_factory=list)
     error: Optional[str] = None
 
     @root_validator

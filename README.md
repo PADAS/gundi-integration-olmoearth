@@ -157,8 +157,9 @@ sends the page once more without them. If Gundi accepts the rest, the refused ev
 aside for good: a rejected event is rejected again every time, so resending it would hold
 back its whole page. Set-aside events are not delivered. The run result counts them
 (`events_rejected` for the run, `events_rejected_total` for the job) and warnings in the
-activity log list every one's `external_event_id` with Gundi's reason. Their sites are still
-recorded as seen.
+activity log list every one's `external_event_id` with Gundi's reason. The same list is kept
+on the job in the saved state (`set_aside`), so it survives a lost log entry. Their sites are
+still recorded as seen.
 
 Nothing is set aside, and the page stays whole in the outbox, when the evidence does not
 point at the events themselves:
@@ -166,6 +167,8 @@ point at the events themselves:
 - Gundi refused more than half of the page, or the only event on it. That looks like a
   wrong event type or a connector fault, so the run fails and the events wait for a fix.
 - Gundi does not accept the rest of the page on the second attempt.
+- The job has already set aside 20 events (`MAX_SET_ASIDE_PER_JOB`) or this page would take
+  it past that. A fault spread thinly over many pages is not a few odd events.
 - The refusal names no event, or is not about an event's own fields (anything other than
   per-event field errors in a validation answer).
 
