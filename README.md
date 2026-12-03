@@ -153,16 +153,21 @@ whole page within seconds, accepted events included. The page waits for the next
 collection instead. Failures to reach Gundi at all are still redelivered.
 
 When Gundi refuses a batch and its answer says which events it will not take, the monitor
-sets those events aside and sends the rest of the page again in the same run. A rejected
-event is rejected again every time, so resending it would hold back its whole page for good.
-Set-aside events are not delivered: the run result counts them (`events_rejected` for the
-run, `events_rejected_total` for the job) and warnings in the activity log list every one's
-`external_event_id` with Gundi's reason. Their sites are still recorded as seen.
+sends the page once more without them. If Gundi accepts the rest, the refused events are set
+aside for good: a rejected event is rejected again every time, so resending it would hold
+back its whole page. Set-aside events are not delivered. The run result counts them
+(`events_rejected` for the run, `events_rejected_total` for the job) and warnings in the
+activity log list every one's `external_event_id` with Gundi's reason. Their sites are still
+recorded as seen.
 
-Two cases leave the page in the outbox as before. One is a refusal that names no event
-(anything other than a per-event validation answer). The other is a page of two or more
-events that Gundi rejects in full: that points at the event type or the connector, not at
-one bad event, so the run fails and the events wait for a fix.
+Nothing is set aside, and the page stays whole in the outbox, when the evidence does not
+point at the events themselves:
+
+- Gundi refused more than half of the page, or the only event on it. That looks like a
+  wrong event type or a connector fault, so the run fails and the events wait for a fix.
+- Gundi does not accept the rest of the page on the second attempt.
+- The refusal names no event, or is not about an event's own fields (anything other than
+  per-event field errors in a validation answer).
 
 The page budget pauses with a saved offset. Reaching Elasticsearch's 10,000-feature window
 marks the job `needs_export`; it is never reported complete, but later scheduled runs

@@ -54,7 +54,8 @@ def _rejections_in_refusal(exc: GundiAPIError, sent: int) -> dict[int, str]:
 
     Gundi validates a batch as a whole and answers a failed validation with one
     entry per event sent: an empty object for a valid event, the field errors for
-    an invalid one. Nothing is stored in that case.
+    an invalid one. Nothing is stored in that case. Only field errors count: an
+    answer carrying ``non_field_errors`` names no event.
     """
     if exc.status_code != 400:
         return {}
@@ -67,6 +68,9 @@ def _rejections_in_refusal(exc: GundiAPIError, sent: int) -> dict[int, str]:
         or len(body) != sent
         or not all(isinstance(item, dict) for item in body)
     ):
+        return {}
+    if any("non_field_errors" in item for item in body):
+        # Not a verdict on an event's own fields; it may not be final.
         return {}
     return {index: _reason(item) for index, item in enumerate(body) if item}
 
