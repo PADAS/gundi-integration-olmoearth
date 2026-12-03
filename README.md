@@ -152,6 +152,14 @@ that the runner does not hand back to PubSub for redelivery: a redelivery would 
 whole page within seconds, accepted events included. The page waits for the next scheduled
 collection instead. Failures to reach Gundi at all are still redelivered.
 
+When Gundi's answer says which events it will not take, the monitor sets those events aside
+and delivers the rest of the page in the same run. A rejected event is rejected again every
+time, so resending it would hold back its whole page for good. Set-aside events are not
+delivered: the job counts them (`events_rejected` in the run result) and a warning in the
+activity log lists their `external_event_id` and Gundi's reason. Their sites are still
+recorded as seen. A rejection that names no event (any refusal other than a per-event
+validation answer) leaves the page in the outbox as before.
+
 The page budget pauses with a saved offset. Reaching Elasticsearch's 10,000-feature window
 marks the job `needs_export`; it is never reported complete, but later scheduled runs
 continue. Use a smaller AOI for the prototype. Empty vector results complete normally.
@@ -184,7 +192,8 @@ Shared runner code in `app/services` comes from the upstream action-runner templ
 unchanged; the connector only calls its existing helpers.
 
 Event preparation works on a copy of the site records. The monitor saves the updated records
-in the same write as the page's outbox, which is resent until delivered and never dropped,
+in the same write as the page's outbox, which is resent until delivered (events Gundi
+rejects are the one thing taken out of it),
 and advances the page offset only after delivery. This keeps polygon logic
 independent of network and storage while preserving the delivery/checkpoint boundary.
 

@@ -48,6 +48,8 @@ class Job(BaseModel):
     result_id: Optional[str] = None
     status: JobStatus = JobStatus.PENDING
     offset: int = 0
+    # Events Gundi refused and the monitor set aside; they were not delivered.
+    rejected_events: int = 0
     error: Optional[str] = None
 
     @root_validator
