@@ -2,6 +2,7 @@
 
 import asyncio
 import calendar
+import logging
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
@@ -13,9 +14,10 @@ from app.services.errors import (
     IntegrationConfigurationError,
     IntegrationError,
 )
+from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
 
-from .change_events import InvalidFeatureError, classify, prepare_event
+from .change_events import InvalidFeatureError, classify, observe, prepare_event
 from .client import (
     FeatureSearchRequest,
     KeywordFilter,
@@ -27,7 +29,7 @@ from .client import (
     is_transient,
 )
 from .configurations import Cadence, PullEventsConfig
-from .delivery import GundiEventSender
+from .delivery import GundiDeliveryError, GundiEventSender, GundiRejectedEvents
 from .imagery import select_thumbnail
 from .monitor_state import (
     ACTIVE_JOB_STATUSES,
@@ -59,8 +61,15 @@ MAX_PREDICTION_WAIT = timedelta(days=3)
 # integration, let it pass with one attempt made.
 VIEWER_PUBLISH_WAIT = timedelta(hours=40)
 VIEWER_PUBLISH_ATTEMPTS = 10
+# A job sets aside at most this many events Gundi rejected. Past it the rejections
+# are no longer a few odd events, so the page is held instead.
+MAX_SET_ASIDE_PER_JOB = 20
+# How many set-aside events one activity-log entry names; more go in further entries.
+REJECTIONS_PER_LOG_ENTRY = 20
 # The action id that collection logs under in the portal.
 COLLECT_ACTION = "pull_events"
+
+logger = logging.getLogger(__name__)
 
 
 def schedule_slot(config: PullEventsConfig, index: int) -> date:
@@ -108,6 +117,8 @@ class Monitor:
         self.sender = sender
         self.now = now.astimezone(timezone.utc)
         self.state: MonitorState
+        # Events this run set aside because Gundi rejected them.
+        self.rejected = 0
 
     async def load(self):
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
@@ -276,25 +287,172 @@ class Monitor:
                 level=LogLevel.WARNING,
             )
 
+    async def _log_set_aside(self, job: Job, refused: list[dict]) -> None:
+        """Name every event that was set aside, in as many entries as it takes."""
+        try:
+            for start in range(0, len(refused), REJECTIONS_PER_LOG_ENTRY):
+                listed = refused[start:start + REJECTIONS_PER_LOG_ENTRY]
+                await log_action_activity(
+                    self.integration_id,
+                    COLLECT_ACTION,
+                    f"Gundi rejected {len(refused)} event(s) of prediction "
+                    f"{job.prediction_id}; they were not delivered. This entry lists "
+                    f"{start + 1} to {start + len(listed)} of {len(refused)}.",
+                    level=LogLevel.WARNING,
+                    data={
+                        "job": job.name,
+                        "prediction_id": job.prediction_id,
+                        "rejected": listed,
+                    },
+                )
+        except Exception:
+            # The events are already out of the page; a failed log entry must not
+            # fail the run, and this is then the only record of them.
+            logger.exception(
+                "Could not log the events Gundi rejected for prediction %s: %s",
+                job.prediction_id, refused,
+            )
+
+    async def _send_without_rejected(
+        self, box: Outbox, job: Job, rejected: dict[int, str]
+    ) -> tuple[list[dict], list[dict]]:
+        """Send the page again without the events Gundi refused.
+
+        Returns the acknowledgements and the refused events. An event Gundi refuses
+        is refused again on every run and takes its page with it, so it is dropped,
+        but only on evidence that the fault is the event's own: no more than half
+        of the page was refused, the job is within MAX_SET_ASIDE_PER_JOB, and Gundi
+        accepts the rest. Otherwise this raises,
+        box.events is untouched and the page stays whole in the outbox.
+        """
+        if len(rejected) * 2 > len(box.events):
+            # Most or all of a page refused points at the event type or the
+            # connector, and a lone event shows nothing either way.
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} of {len(box.events)} event(s) of a page "
+                f"of prediction {job.prediction_id}; the page stays in the outbox. "
+                f"First reason: {rejected[min(rejected)]}"
+            )
+        if len(job.set_aside) + len(rejected) > MAX_SET_ASIDE_PER_JOB:
+            # The half test sees one page; this one sees a fault spread thinly
+            # over many.
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} more event(s) of prediction "
+                f"{job.prediction_id}, which already has {len(job.set_aside)} set aside "
+                f"(limit {MAX_SET_ASIDE_PER_JOB}); the page stays in the outbox. "
+                f"First reason: {rejected[min(rejected)]}"
+            )
+        kept = [e for index, e in enumerate(box.events) if index not in rejected]
+        try:
+            # One more POST at most.
+            acknowledgements = await self.sender.send(kept)
+        except GundiRejectedEvents as again:
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} event(s) of a page of prediction "
+                f"{job.prediction_id}, then {len(again.rejected)} more when the rest was "
+                "sent again; the page stays in the outbox. First reasons: "
+                f"{rejected[min(rejected)]}; {again.rejected[min(again.rejected)]}"
+            ) from again
+        except Exception as exc:
+            if is_retryable_failure(exc):
+                # The runner redelivers this run within seconds; a warning on
+                # every attempt would only repeat itself.
+                raise
+            # The failure itself says nothing about the events the first answer
+            # blamed, and they are what keeps the page from going through.
+            try:
+                await log_action_activity(
+                    self.integration_id,
+                    COLLECT_ACTION,
+                    f"Gundi rejected {len(rejected)} event(s) of a page of prediction "
+                    f"{job.prediction_id}, and sending the rest again failed; the page "
+                    f"stays in the outbox. First reason: {rejected[min(rejected)]}",
+                    level=LogLevel.WARNING,
+                    data={"job": job.name, "prediction_id": job.prediction_id},
+                )
+            except Exception:
+                logger.exception(
+                    "Could not log the rejection that precedes a failed resend for "
+                    "prediction %s: %s", job.prediction_id, rejected,
+                )
+            raise
+        refused = [
+            {
+                "external_event_id": box.events[index]["event_details"].get("external_event_id"),
+                "reason": reason,
+            }
+            for index, reason in sorted(rejected.items())
+        ]
+        self._take_out_of_sites(box, job, [box.events[index] for index in rejected], kept)
+        box.events = kept
+        return acknowledgements, refused
+
+    def _take_out_of_sites(
+        self, box: Outbox, job: Job, dropped: list[dict], kept: list[dict]
+    ) -> None:
+        """Undo what the dropped events recorded at their sites.
+
+        The page's site records were saved as if every event would be delivered.
+        A site that only a dropped event reported must not count as alerted, or its
+        next detection goes out as seen before. Each affected site goes back to its
+        record from before the page, and the page's kept events are counted again.
+        """
+        if box.sites_before is None:
+            return
+        for site in {event["event_details"]["site_id"] for event in dropped}:
+            if site not in box.sites_before:
+                continue
+            before = box.sites_before[site]
+            if before is None:
+                self.state.sites.pop(site, None)
+            else:
+                self.state.sites[site] = before.copy(deep=True)
+            for event in kept:
+                details = event["event_details"]
+                if details["site_id"] == site:
+                    observe(
+                        self.state.sites,
+                        site,
+                        details["post_change"],
+                        job,
+                        datetime.fromisoformat(details["first_discovered_at"]),
+                    )
+
     async def flush_outbox(self) -> list[dict]:
         """Deliver and commit the pending page, if any; return the events it sent.
 
         Delivery is at least once: if the POST fails, or its response is lost, the
         page stays in the outbox and is sent again on the next run. Each event keeps
-        its external_event_id, so a rare duplicate is recognizable.
+        its external_event_id, so a rare duplicate is recognizable. The one thing
+        ever taken out of a page is events Gundi names as rejected, no more than
+        half of the page, once it has accepted the others (see
+        _send_without_rejected).
         """
         box = self.state.outbox
         if box is None:
             return []
         job = next(j for j in self.state.jobs if j.name == box.job_name)
+        refused: list[dict] = []
         if box.events:
-            acknowledgements = await self.sender.send(box.events)
+            try:
+                acknowledgements = await self.sender.send(box.events)
+            except GundiRejectedEvents as exc:
+                acknowledgements, refused = await self._send_without_rejected(
+                    box, job, exc.rejected
+                )
             if job.include_thumbnails:
                 await self._queue_thumbnails(box.events, acknowledgements)
+        # Recorded on the job in the same save as the commit, so the events stay
+        # named even if the log entry below is never written.
+        job.set_aside += refused
+        self.rejected += len(refused)
         job.offset = box.next_offset
         job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
         self.state.outbox = None
+        # The set-aside is saved with the page's commit, never before it.
         await self.save()
+        if refused:
+            await self._log_set_aside(job, refused)
         return box.events
 
     async def _stop_job(self, job: Job, status: JobStatus, error: str):
@@ -462,12 +620,19 @@ class Monitor:
             # Never skip a detection silently: stop the job at this page.
             await self._stop_job(job, JobStatus.FAILED, f"At offset {job.offset}: {exc}")
             raise
-        # The site records are saved with the outbox, which is resent until delivered
-        # and never dropped, so they cannot run ahead of what is sent.
+        # The site records are saved with the outbox, which is resent until delivered,
+        # so they cannot run ahead of what is sent. An event set aside because Gundi
+        # rejected it is taken back out of them, from the records kept here.
+        touched = {event["event_details"]["site_id"] for event in events}
+        sites_before = {
+            site: self.state.sites[site].copy(deep=True) if site in self.state.sites else None
+            for site in touched
+        }
         self.state.sites = sites
         self.state.outbox = Outbox(
             job_name=job.name,
             events=events,
+            sites_before=sites_before,
             next_offset=job.offset + len(response.records),
             # A short page proves exhaustion. ES totals can be lower bounds at 10,000.
             complete=len(response.records) < query.limit,
@@ -516,7 +681,9 @@ class Monitor:
             await self.save()
 
     async def collect(self) -> dict:
+        self.rejected = 0
         await self.load()
+        pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
         pages = 0
         # submit() never starts a prediction while another is active, so there is
@@ -528,17 +695,22 @@ class Monitor:
                 pages += 1
         await self.deliver_thumbnails()
         kinds = Counter(event["event_details"]["detection_kind"] for event in sent)
+        # A job the opening flush finished is no longer active, but this run worked on it.
+        worked_on = job or next((j for j in self.state.jobs if j.name == pending), None)
         return {
             "events_sent": len(sent),
+            # This run only, like events_sent; the job keeps its own total.
+            "events_rejected": self.rejected,
             "thumbnails_pending": len(self.state.thumbnails),
             "detections_by_kind": dict(kinds),
             "pages_read": pages,
             "known_sites": len(self.state.sites),
             # Only the job this run worked on, so log entries stay short as history grows.
-            "job": job and {
-                "prediction_id": job.prediction_id,
-                "status": job.status.value,
-                "offset": job.offset,
-                "error": job.error,
+            "job": worked_on and {
+                "prediction_id": worked_on.prediction_id,
+                "status": worked_on.status.value,
+                "offset": worked_on.offset,
+                "events_rejected_total": len(worked_on.set_aside),
+                "error": worked_on.error,
             },
         }

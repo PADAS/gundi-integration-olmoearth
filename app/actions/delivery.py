@@ -1,10 +1,13 @@
 """Delivery of a monitor's outbox batches to Gundi."""
 
+import json
 from typing import Optional
 
 import stamina
 
+# app.settings loads before gundi_client_v2 (see app/services/errors.py).
 from app.services.errors import IntegrationBadResponseError, IntegrationError
+from gundi_client_v2.errors import GundiAPIError
 from app.services.gundi import (  # app.settings loads before gundi_client_v2
     GUNDI_API_RETRY,
     GundiClient,
@@ -25,6 +28,51 @@ class GundiDeliveryError(IntegrationError):
     """
 
     default_title = "Gundi did not accept the data"
+
+
+class GundiRejectedEvents(GundiDeliveryError):
+    """Gundi refused a batch and named the events it will not take.
+
+    ``rejected`` maps each such event's position in the batch to Gundi's reason.
+    Nothing of the batch was stored, so the other events still have to be sent.
+    """
+
+    default_title = "Gundi rejected some events"
+
+    def __init__(self, rejected: dict[int, str]):
+        self.rejected = rejected
+        super().__init__(f"Gundi rejected {len(rejected)} event(s) of the batch.")
+
+
+def _reason(errors) -> str:
+    text = errors if isinstance(errors, str) else json.dumps(errors, default=str)
+    return text[:300]
+
+
+def _rejections_in_refusal(exc: GundiAPIError, sent: int) -> dict[int, str]:
+    """The events a 400 blames, by position; empty when the answer names none.
+
+    Gundi validates a batch as a whole and answers a failed validation with one
+    entry per event sent: an empty object for a valid event, the field errors for
+    an invalid one. Nothing is stored in that case. Only field errors count: an
+    answer carrying ``non_field_errors`` names no event.
+    """
+    if exc.status_code != 400:
+        return {}
+    try:
+        body = json.loads(exc.detail)
+    except (TypeError, ValueError):
+        return {}
+    if (
+        not isinstance(body, list)
+        or len(body) != sent
+        or not all(isinstance(item, dict) for item in body)
+    ):
+        return {}
+    if any("non_field_errors" in item for item in body):
+        # Not a verdict on an event's own fields; it may not be final.
+        return {}
+    return {index: _reason(item) for index, item in enumerate(body) if item}
 
 
 @stamina.retry(**GUNDI_API_RETRY)
@@ -58,8 +106,22 @@ class GundiEventSender:
         return self._client
 
     async def send(self, events: list[dict]) -> list[dict]:
-        """POST the batch once; raise unless Gundi acknowledged every event."""
-        response = await (await self._gundi()).post_events(data=events)
+        """POST the batch once; raise unless Gundi acknowledged every event.
+
+        Raises GundiRejectedEvents when the answer says which events Gundi will not
+        take, so the caller can set those aside instead of sending them forever.
+        """
+        # Looked up outside the try: only the POST's answer speaks about the events.
+        gundi = await self._gundi()
+        try:
+            response = await gundi.post_events(data=events)
+        except GundiAPIError as exc:
+            rejected = _rejections_in_refusal(exc, len(events))
+            if rejected:
+                raise GundiRejectedEvents(rejected) from exc
+            raise
+        # An "errors" entry in an accepted answer is not known to be final, so it
+        # is not treated as a rejection: the whole batch is sent again.
         if (
             not isinstance(response, list)
             or len(response) != len(events)
@@ -68,7 +130,6 @@ class GundiEventSender:
             raise GundiDeliveryError(
                 "Gundi did not acknowledge every event; the batch will be sent again."
             )
-
         return response
 
     async def attach(self, event_id: str, filename: str, data: bytes) -> None:

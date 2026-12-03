@@ -152,6 +152,27 @@ that the runner does not hand back to PubSub for redelivery: a redelivery would 
 whole page within seconds, accepted events included. The page waits for the next scheduled
 collection instead. Failures to reach Gundi at all are still redelivered.
 
+When Gundi refuses a batch and its answer says which events it will not take, the monitor
+sends the page once more without them. If Gundi accepts the rest, the refused events are set
+aside for good: a rejected event is rejected again every time, so resending it would hold
+back its whole page. Set-aside events are not delivered. The run result counts them
+(`events_rejected` for the run, `events_rejected_total` for the job) and warnings in the
+activity log list every one's `external_event_id` with Gundi's reason. The same list is kept
+on the job in the saved state (`set_aside`), so it survives a lost log entry. What a set-aside
+event recorded at its site is undone, so a site that only it reported is not counted as seen
+and its next detection still goes out as a new site.
+
+Nothing is set aside, and the page stays whole in the outbox, when the evidence does not
+point at the events themselves:
+
+- Gundi refused more than half of the page, or the only event on it. That looks like a
+  wrong event type or a connector fault, so the run fails and the events wait for a fix.
+- Gundi does not accept the rest of the page on the second attempt.
+- The job has already set aside 20 events (`MAX_SET_ASIDE_PER_JOB`) or this page would take
+  it past that. A fault spread thinly over many pages is not a few odd events.
+- The refusal names no event, or is not about an event's own fields (anything other than
+  per-event field errors in a validation answer).
+
 The page budget pauses with a saved offset. Reaching Elasticsearch's 10,000-feature window
 marks the job `needs_export`; it is never reported complete, but later scheduled runs
 continue. Use a smaller AOI for the prototype. Empty vector results complete normally.
@@ -184,7 +205,8 @@ Shared runner code in `app/services` comes from the upstream action-runner templ
 unchanged; the connector only calls its existing helpers.
 
 Event preparation works on a copy of the site records. The monitor saves the updated records
-in the same write as the page's outbox, which is resent until delivered and never dropped,
+in the same write as the page's outbox, which is resent until delivered (events Gundi
+rejects are the one thing taken out of it),
 and advances the page offset only after delivery. This keeps polygon logic
 independent of network and storage while preserving the delivery/checkpoint boundary.
 
