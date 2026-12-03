@@ -139,8 +139,9 @@ already be public, and the token needs BUILD permission and access to the viewer
 and prediction. A transient publication failure (a connection error, a timeout,
 lock contention, 429 or 5xx) stops collection before new events are sent;
 retrying collection re-reads the config and does not duplicate associations.
-After 10 such failures, or on any other error (a private or missing viewer, a
-token without permission, an unexpected response), the connector logs a warning
+If such failures continue for 40 hours after the first one, or on any other error
+(a private or missing viewer, a token without permission, an unexpected response),
+the connector logs a warning
 and sends the prediction's events without `prediction_viewer_url`. The viewer is
 optional; the detections are not.
 Runner updates to the same viewer are serialized through Redis. Studio's current

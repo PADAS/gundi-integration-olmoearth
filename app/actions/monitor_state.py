@@ -41,6 +41,8 @@ class Job(BaseModel):
     changes_since: Optional[date] = None
     viewer_config_id: Optional[str] = None
     viewer_publish_failures: int = 0
+    # When publishing to the viewer first failed transiently; starts the give-up window.
+    viewer_publish_failed_at: Optional[datetime] = None
     include_thumbnails: bool = False
     result_id: Optional[str] = None
     status: JobStatus = JobStatus.PENDING

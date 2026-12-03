@@ -147,6 +147,11 @@ in the outbox and is sent again on the next collection, before any new page is r
 duplicate event carries the same `event_details.external_event_id` as the original, so it can
 be recognized. Once Gundi acknowledges every event, the page offset advances.
 
+When Gundi answers but does not accept every event, the run fails with a delivery error
+that the runner does not hand back to PubSub for redelivery: a redelivery would re-post the
+whole page within seconds, accepted events included. The page waits for the next scheduled
+collection instead. Failures to reach Gundi at all are still redelivered.
+
 The page budget pauses with a saved offset. Reaching Elasticsearch's 10,000-feature window
 marks the job `needs_export`; it is never reported complete, but later scheduled runs
 continue. Use a smaller AOI for the prototype. Empty vector results complete normally.

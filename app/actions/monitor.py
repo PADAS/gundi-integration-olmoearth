@@ -51,9 +51,11 @@ IMAGERY_LAG_DAYS = 14
 # A prediction still unfinished this long after submission (stalled, or in a status
 # the monitor does not know) fails its job, so the monitor moves on to the next slot.
 MAX_PREDICTION_WAIT = timedelta(days=3)
-# Collection runs that may fail transiently to publish to the viewer before
-# events go out without the viewer link.
-VIEWER_PUBLISH_ATTEMPTS = 10
+# How long publishing to the viewer may keep failing transiently before events go
+# out without the viewer link. Measured from the first failure, not counted in
+# runs: PubSub redelivers a failed run within seconds to minutes, so a count
+# would be spent inside one short outage.
+VIEWER_PUBLISH_WAIT = timedelta(hours=40)
 # The action id that collection logs under in the portal.
 COLLECT_ACTION = "pull_events"
 
@@ -314,14 +316,17 @@ class Monitor:
 
         Events link to the viewer only once it holds the prediction. Transient
         failures stop collection so the next run retries. A permanent failure, or
-        VIEWER_PUBLISH_ATTEMPTS transient ones, drops the job's viewer link rather
-        than its events: the viewer is optional, the detections are not.
+        transient ones lasting VIEWER_PUBLISH_WAIT, drops the job's viewer link
+        rather than its events: the viewer is optional, the detections are not.
         """
         try:
             await self._add_to_viewer_locked(job, result_id)
         except IntegrationError as exc:
             job.viewer_publish_failures += 1
-            if is_transient(exc) and job.viewer_publish_failures < VIEWER_PUBLISH_ATTEMPTS:
+            if job.viewer_publish_failed_at is None:
+                job.viewer_publish_failed_at = self.now
+            waited = self.now - job.viewer_publish_failed_at
+            if is_transient(exc) and waited < VIEWER_PUBLISH_WAIT:
                 await self.save()
                 raise
             await log_action_activity(

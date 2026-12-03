@@ -4,12 +4,27 @@ from typing import Optional
 
 import stamina
 
-from app.services.errors import IntegrationBadResponseError
+from app.services.errors import IntegrationError
 from app.services.gundi import (  # app.settings loads before gundi_client_v2
     GUNDI_API_RETRY,
     GundiClient,
     GundiDataSenderClient,
 )
+
+
+class GundiDeliveryError(IntegrationError):
+    """Gundi answered, but did not accept what the monitor sent.
+
+    Deliberately not an IntegrationBadResponseError. That category names the
+    provider (OlmoEarth) in the activity log, and the runner redelivers a
+    status-less one through PubSub within seconds. A redelivery re-posts the
+    whole outbox page, including the events Gundi already accepted, and an
+    answer that rejects an event is not going to change in that time. With the
+    base category the runner treats the failure as final: the run fails once and
+    the outbox is sent again on the next scheduled run.
+    """
+
+    default_title = "Gundi did not accept the data"
 
 
 @stamina.retry(**GUNDI_API_RETRY)
@@ -22,7 +37,7 @@ async def get_gundi_client(integration_id: str) -> GundiDataSenderClient:
     async with GundiClient() as gundi:
         api_key = await gundi.get_integration_api_key(integration_id=str(integration_id))
     if not api_key:
-        raise IntegrationBadResponseError(
+        raise GundiDeliveryError(
             f"Gundi returned no API key for integration {integration_id}."
         )
     return GundiDataSenderClient(integration_api_key=api_key)
@@ -48,7 +63,7 @@ class GundiEventSender:
             or len(response) != len(events)
             or any(not isinstance(item, dict) or item.get("errors") for item in response)
         ):
-            raise IntegrationBadResponseError(
+            raise GundiDeliveryError(
                 "Gundi did not acknowledge every event; the batch will be sent again."
             )
 
@@ -61,4 +76,4 @@ class GundiEventSender:
         if (not isinstance(response, list) or len(response) != 1
                 or not isinstance(response[0], dict) or response[0].get("errors")
                 or not response[0].get("object_id")):
-            raise IntegrationBadResponseError("Gundi did not acknowledge the thumbnail")
+            raise GundiDeliveryError("Gundi did not acknowledge the thumbnail")
