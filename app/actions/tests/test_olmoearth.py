@@ -26,7 +26,7 @@ from app.actions.monitor import (
     build_feature_query,
     schedule_slot,
 )
-from app.actions.delivery import GundiEventSender
+from app.actions.delivery import GundiDeliveryError, GundiEventSender, get_gundi_client
 from app.actions.monitor_state import STATE_ACTION, Job
 from app.services.errors import (
     IntegrationAuthError,
@@ -35,6 +35,8 @@ from app.services.errors import (
     IntegrationConnectionError,
     IntegrationError,
 )
+from app.services.errors import classify_error
+from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
 
 UTC = dt.timezone.utc
@@ -806,8 +808,35 @@ async def test_event_sender_posts_once_per_call_and_reuses_its_client(mocker):
 async def test_event_sender_rejects_unclean_acknowledgement(mocker, response):
     client_ = SimpleNamespace(post_events=AsyncMock(return_value=response))
     mocker.patch("app.actions.delivery.get_gundi_client", AsyncMock(return_value=client_))
-    with pytest.raises(IntegrationBadResponseError):
+    with pytest.raises(GundiDeliveryError):
         await GundiEventSender("integration-1").send([{"title": "test"}])
+
+
+@pytest.mark.asyncio
+async def test_missing_gundi_api_key_stays_retryable(mocker):
+    """An empty key lookup sent nothing, so it is not a delivery rejection and the
+    runner may redeliver the run."""
+    gundi = AsyncMock()
+    gundi.__aenter__.return_value = gundi
+    gundi.get_integration_api_key.return_value = None
+    mocker.patch("app.actions.delivery.GundiClient", return_value=gundi)
+    with pytest.raises(IntegrationBadResponseError, match="no API key") as raised:
+        await get_gundi_client("integration-1")
+    assert not isinstance(raised.value, GundiDeliveryError)
+    assert is_retryable_failure(raised.value) is True
+
+
+def test_gundi_rejection_is_not_redelivered_and_does_not_blame_the_provider():
+    """PubSub must not redeliver a run Gundi rejected: each redelivery would
+    re-post the whole outbox page, accepted events included."""
+    error = GundiDeliveryError("Gundi did not acknowledge every event.")
+    assert is_retryable_failure(error) is False
+    classified = classify_error(error)
+    assert classified.error_type != "bad_response"
+    assert "provider" not in classified.title
+    # The contrast this guards: the same condition as a status-less bad response
+    # is redelivered by the runner.
+    assert is_retryable_failure(IntegrationBadResponseError("not acknowledged")) is True
 
 
 @pytest.mark.asyncio
@@ -1268,11 +1297,72 @@ async def test_transient_viewer_errors_give_up_on_the_link(config, api, store):
     monitor = await seed(config, api, store)
     store.value["jobs"][0]["viewer_config_id"] = VIEWER
     api.add_to_viewer.side_effect = IntegrationConnectionError("unavailable")
-    for attempt in range(1, monitor_module.VIEWER_PUBLISH_ATTEMPTS):
+    # Redeliveries inside a short outage don't spend the budget, however many.
+    for attempt in range(1, 26):
+        monitor.now = NOW + dt.timedelta(minutes=attempt)
         with pytest.raises(IntegrationConnectionError):
             await monitor.collect()
         assert store.value["jobs"][0]["viewer_publish_failures"] == attempt
         monitor.sender.send.assert_not_awaited()
+    first_failure = NOW + dt.timedelta(minutes=1)
+    assert Job.parse_obj(store.value["jobs"][0]).viewer_publish_failed_at == first_failure
+    # Still failing just inside the window: keep waiting.
+    monitor.now = first_failure + monitor_module.VIEWER_PUBLISH_WAIT - dt.timedelta(minutes=1)
+    with pytest.raises(IntegrationConnectionError):
+        await monitor.collect()
+    monitor.sender.send.assert_not_awaited()
+    # Once the window has passed, the events go out without the link.
+    monitor.now = first_failure + monitor_module.VIEWER_PUBLISH_WAIT
+    await monitor.collect()
+    details = monitor.sender.send.call_args.args[0][0]["event_details"]
+    assert "prediction_viewer_url" not in details
+    assert store.value["jobs"][0]["viewer_config_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_elapsed_time_alone_does_not_give_up_on_the_link(config, api, store):
+    """One failure, then a long gap in which publishing was never tried (runs
+    failing earlier, a paused integration): the next failure must not drop the link."""
+    lock = AsyncMock()
+    lock.acquire.return_value = True
+    store.db_client = SimpleNamespace(lock=lambda *args, **kwargs: lock)
+    api.search_features.return_value = page([feature()])
+    monitor = await seed(config, api, store)
+    store.value["jobs"][0]["viewer_config_id"] = VIEWER
+    api.add_to_viewer.side_effect = IntegrationConnectionError("unavailable")
+    with pytest.raises(IntegrationConnectionError):
+        await monitor.collect()
+    monitor.now = NOW + monitor_module.VIEWER_PUBLISH_WAIT + dt.timedelta(hours=1)
+    with pytest.raises(IntegrationConnectionError):
+        await monitor.collect()
+    job = store.value["jobs"][0]
+    assert job["viewer_publish_failures"] == 2
+    assert job["viewer_config_id"] == VIEWER
+    monitor.sender.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failures_saved_without_a_time_count_from_submission(config, api, store):
+    """A job that had nearly used the old run-count budget when this deployed does
+    not start a whole new window."""
+    lock = AsyncMock()
+    lock.acquire.return_value = True
+    store.db_client = SimpleNamespace(lock=lambda *args, **kwargs: lock)
+    api.search_features.return_value = page([feature()])
+    monitor = await seed(config, api, store)
+    saved = store.value["jobs"][0]
+    saved.update(
+        viewer_config_id=VIEWER,
+        viewer_publish_failures=monitor_module.VIEWER_PUBLISH_ATTEMPTS - 1,
+    )
+    saved.pop("viewer_publish_failed_at", None)
+    submitted_at = Job.parse_obj(saved).submitted_at
+    assert Job.parse_obj(saved).viewer_publish_failed_at == submitted_at
+    api.add_to_viewer.side_effect = IntegrationConnectionError("unavailable")
+    monitor = make_monitor(
+        config, api, store, now=submitted_at + monitor_module.VIEWER_PUBLISH_WAIT
+    )
+    await monitor.load()
     await monitor.collect()
     details = monitor.sender.send.call_args.args[0][0]["event_details"]
     assert "prediction_viewer_url" not in details
