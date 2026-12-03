@@ -115,7 +115,9 @@ field, so repeats cannot be colored lower.
 `site_id` is a stand-in until OlmoEarth assigns its own site or change-track IDs. A site
 that drifts or grows across a cell edge gets a second ID and is reported as new, and two
 unrelated changes in one cell share an ID. Nothing PATCHes a delivered EarthRanger event.
-Antimeridian-spanning AOIs are rejected. Geometry is selected by intersection, not clipped
+In the portal the area of interest is shown on a map. It can be drawn there, or imported
+from GeoJSON by pasting it or uploading a file. The map takes one polygon without holes; a
+MultiPolygon is still accepted through the API. Antimeridian-spanning AOIs are rejected. Geometry is selected by intersection, not clipped
 to the AOI.
 
 ## Recovery and completeness
@@ -190,6 +192,26 @@ sieve/simplification settings for the pilot.
 
 Large-result export and downstream event updates are follow-up work.
 
+## EarthRanger event type
+
+Detections are sent with the event type set in **EarthRanger event type** on the Collect LCC
+Events form (default `olmoearth_detection`). There are two ways to set it up:
+
+- **Use an existing event type.** Once the integration is connected to an EarthRanger
+  destination, the field lists that site's event types (the EarthRanger integration's
+  `list_event_types` reference action, run at the destination). A value can still be typed.
+  The event type must take polygon geometry.
+- **Create the default one.** Run **Create EarthRanger Event Type** after choosing an event
+  category from the destination's list. It adds the "OlmoEarth Detection" event type
+  (`olmoearth_detection`, polygon geometry, with the form the events fill, kept in
+  `app/actions/default_event_type.json`) to every connected EarthRanger site that lacks it.
+  A site that already has an event type with that value is left as it is; the result says
+  so, and warns if that type does not take polygons. The category must already exist.
+
+To create the event type, the connector reads the destination's site URL and saved
+authentication from Gundi and calls EarthRanger with them. Nothing of it is stored in this
+connector, and the credentials need permission to add event types in EarthRanger.
+
 ## Code layout
 
 - `app/routers/actions.py`: shared HTTP routes for executing Gundi actions.
@@ -199,6 +221,8 @@ Large-result export and downstream event updates are follow-up work.
 - `app/actions/monitor.py`: submission, collection, pagination and delivery recovery.
 - `app/actions/monitor_state.py`: the persisted ledger (jobs, events, outbox) and monitor identity.
 - `app/actions/delivery.py`: one-shot Gundi delivery and acknowledgement check.
+- `app/actions/event_type.py`: creates the default event type at EarthRanger destinations.
+- `app/actions/earthranger.py`: the EarthRanger calls it makes, with no Gundi dependency.
 - `app/actions/change_events.py`: date parsing, site IDs and event construction.
 
 Shared runner code in `app/services` comes from the upstream action-runner template and is

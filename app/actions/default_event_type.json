@@ -1,0 +1,315 @@
+{
+  "value": "olmoearth_detection",
+  "display": "OlmoEarth Detection",
+  "geometry_type": "Polygon",
+  "default_priority": 0,
+  "default_state": "active",
+  "icon": "generic_rep",
+  "is_active": true,
+  "schema": {
+    "json": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "olmoearth_link": {
+          "deprecated": false,
+          "title": "OlmoEarth Link",
+          "default": "",
+          "description": "Visit in OlmoEarth",
+          "type": "string",
+          "format": "uri"
+        },
+        "oe_start_time": {
+          "deprecated": false,
+          "title": "OlmoEarth Start Time",
+          "description": "",
+          "format": "date-time",
+          "type": "string"
+        },
+        "oe_end_time": {
+          "deprecated": false,
+          "title": "OlmoEarth End Time",
+          "description": "",
+          "format": "date-time",
+          "type": "string"
+        },
+        "oe_prediction_result_id": {
+          "deprecated": false,
+          "title": "OlmoEarth Prediction Result ID",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "oe_prediction_result_file_id": {
+          "deprecated": false,
+          "title": "OlmoEarth Prediction Result File ID",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "oe_created_at": {
+          "deprecated": false,
+          "title": "OlmoEarth Prediction Created At",
+          "description": "",
+          "format": "date-time",
+          "type": "string"
+        },
+        "class_id": {
+          "deprecated": false,
+          "title": "OlmoEarth Class ID",
+          "description": "",
+          "type": "number"
+        },
+        "change_outcome": {
+          "deprecated": false,
+          "title": "OlmoEarth Change Outcome",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "area_sq_km": {
+          "deprecated": false,
+          "title": "Area (km^2)",
+          "description": "",
+          "type": "number"
+        },
+        "pre_change": {
+          "deprecated": false,
+          "title": "Pre-change",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "src": {
+          "deprecated": false,
+          "title": "Source land cover",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "dst": {
+          "deprecated": false,
+          "title": "Destination land cover",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "binary": {
+          "deprecated": false,
+          "title": "Change flag",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "site_id": {
+          "deprecated": false,
+          "title": "Site ID",
+          "default": "",
+          "description": "",
+          "type": "string"
+        },
+        "first_discovered_at": {
+          "deprecated": false,
+          "title": "First discovered",
+          "description": "",
+          "format": "date-time",
+          "type": "string"
+        },
+        "change_date_precision": {
+          "deprecated": false,
+          "title": "Change date precision",
+          "default": "",
+          "description": "",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "ui": {
+      "fields": {
+        "olmoearth_link": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "oe_start_time": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "DATE_TIME"
+        },
+        "oe_end_time": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "DATE_TIME"
+        },
+        "oe_prediction_result_id": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "oe_prediction_result_file_id": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "oe_created_at": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "DATE_TIME"
+        },
+        "class_id": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "NUMERIC",
+          "placeholder": ""
+        },
+        "change_outcome": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "area_sq_km": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "NUMERIC",
+          "placeholder": ""
+        },
+        "pre_change": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "src": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "dst": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "binary": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "site_id": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        },
+        "first_discovered_at": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "DATE_TIME"
+        },
+        "change_date_precision": {
+          "conditionalDependents": [],
+          "parent": "section-1",
+          "type": "TEXT",
+          "inputType": "SHORT_TEXT",
+          "placeholder": ""
+        }
+      },
+      "headers": {},
+      "order": [
+        "section-1"
+      ],
+      "sections": {
+        "section-1": {
+          "columns": 1,
+          "conditions": [],
+          "isActive": true,
+          "label": "Details",
+          "leftColumn": [
+            {
+              "name": "olmoearth_link",
+              "type": "field"
+            },
+            {
+              "name": "oe_start_time",
+              "type": "field"
+            },
+            {
+              "name": "oe_end_time",
+              "type": "field"
+            },
+            {
+              "name": "oe_prediction_result_id",
+              "type": "field"
+            },
+            {
+              "name": "oe_prediction_result_file_id",
+              "type": "field"
+            },
+            {
+              "name": "oe_created_at",
+              "type": "field"
+            },
+            {
+              "name": "class_id",
+              "type": "field"
+            },
+            {
+              "name": "change_outcome",
+              "type": "field"
+            },
+            {
+              "name": "area_sq_km",
+              "type": "field"
+            },
+            {
+              "name": "pre_change",
+              "type": "field"
+            },
+            {
+              "name": "src",
+              "type": "field"
+            },
+            {
+              "name": "dst",
+              "type": "field"
+            },
+            {
+              "name": "binary",
+              "type": "field"
+            },
+            {
+              "name": "site_id",
+              "type": "field"
+            },
+            {
+              "name": "first_discovered_at",
+              "type": "field"
+            },
+            {
+              "name": "change_date_precision",
+              "type": "field"
+            }
+          ],
+          "rightColumn": []
+        }
+      }
+    }
+  }
+}
