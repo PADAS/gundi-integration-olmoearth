@@ -352,6 +352,25 @@ class Monitor:
                 "sent again; the page stays in the outbox. First reasons: "
                 f"{rejected[min(rejected)]}; {again.rejected[min(again.rejected)]}"
             ) from again
+        except Exception:
+            # The failure itself says nothing about the events the first answer
+            # blamed, and they are what keeps the page from going through.
+            try:
+                await log_action_activity(
+                    self.integration_id,
+                    COLLECT_ACTION,
+                    f"Gundi rejected {len(rejected)} event(s) of a page of prediction "
+                    f"{job.prediction_id}, and sending the rest again failed; the page "
+                    f"stays in the outbox. First reason: {rejected[min(rejected)]}",
+                    level=LogLevel.WARNING,
+                    data={"job": job.name, "prediction_id": job.prediction_id},
+                )
+            except Exception:
+                logger.exception(
+                    "Could not log the rejection that precedes a failed resend for "
+                    "prediction %s: %s", job.prediction_id, rejected,
+                )
+            raise
         refused = [
             {
                 "external_event_id": box.events[index]["event_details"].get("external_event_id"),
@@ -368,8 +387,9 @@ class Monitor:
         Delivery is at least once: if the POST fails, or its response is lost, the
         page stays in the outbox and is sent again on the next run. Each event keeps
         its external_event_id, so a rare duplicate is recognizable. The one thing
-        ever taken out of a page is a minority of events Gundi names as rejected,
-        once it has accepted the others (see _send_without_rejected).
+        ever taken out of a page is events Gundi names as rejected, no more than
+        half of the page, once it has accepted the others (see
+        _send_without_rejected).
         """
         box = self.state.outbox
         if box is None:

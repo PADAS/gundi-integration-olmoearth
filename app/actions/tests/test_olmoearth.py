@@ -917,14 +917,18 @@ async def test_nothing_is_set_aside_unless_gundi_accepts_the_rest(
             await monitor.collect()
         assert not isinstance(raised.value, GundiRejectedEvents)
         assert is_retryable_failure(raised.value) is False
+        assert not [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
     else:
+        # The failure keeps its own type; a warning carries the first answer's reason.
         with pytest.raises(type(resend)):
             await monitor.collect()
+        (warning,) = [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
+        assert "stays in the outbox" in warning.args[2] and "no lat" in warning.args[2]
+    activity_log.reset_mock()
     assert monitor.sender.send.await_count == 2
     assert len(store.value["outbox"]["events"]) == 2
     assert store.value["jobs"][0]["set_aside"] == []
     assert store.value["jobs"][0]["offset"] == 0
-    assert not [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
     # A later run starts from the whole page again and can then finish it.
     api.search_features.return_value = page([])
     monitor.sender.send.side_effect = [
@@ -1068,6 +1072,24 @@ async def test_failed_rejection_log_does_not_fail_the_run(
     assert store.value["outbox"] is None
     refused = monitor.sender.send.call_args_list[0].args[0][0]
     assert refused["event_details"]["external_event_id"] in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_failed_log_of_a_failed_resend_keeps_the_resend_failure(
+    config, api, store, activity_log, caplog
+):
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature("f1"), feature("f2")])
+    monitor.sender.send.side_effect = [
+        GundiRejectedEvents({0: "no lat"}),
+        httpx.ReadTimeout("lost acknowledgement"),
+    ]
+    activity_log.side_effect = RuntimeError("publish failed")
+    with caplog.at_level("ERROR", logger=monitor_module.__name__):
+        with pytest.raises(httpx.ReadTimeout):
+            await monitor.collect()
+    assert "no lat" in caplog.text
+    assert len(store.value["outbox"]["events"]) == 2
 
 
 @pytest.mark.asyncio
