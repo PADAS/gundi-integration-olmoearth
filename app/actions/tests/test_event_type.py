@@ -7,43 +7,37 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from app.actions import earthranger, event_type, handlers
+from app.actions import event_type, handlers
 from app.actions.change_events import FORM_END_TIME, FORM_FIELDS, FORM_START_TIME
 from app.actions.configurations import CreateEventTypeConfig, PullEventsConfig
 from app.actions.core import ExecutableActionMixin, GenericActionConfiguration
-from app.services.errors import (
-    IntegrationAuthError,
-    IntegrationBadResponseError,
-    IntegrationConfigurationError,
-    IntegrationConnectionError,
-)
+from app.services.errors import IntegrationConfigurationError, classify_error
+from app.services.retry_policies import is_retryable_failure
 from gundi_client_v2.errors import GundiAPIError
 
-SITE = "https://er.example.test"
-CATEGORIES = [
-    {"value": "monitoring", "display": "Monitoring"},
-    {"value": "security", "display": "Security"},
-]
+API = "https://gundi.example.test/v2/integrations"
 
 
-def destination(name="Reserve", type_="earth_ranger", auth=None, base_url=SITE + "/"):
+def destination(name="Reserve", type_="earth_ranger", actions=("auth", "create_event_type")):
     """A connection's destination and the integration details Gundi holds for it."""
-    summary = SimpleNamespace(id=name, type=SimpleNamespace(value=type_))
-    data = {"authentication_type": "token", "token": "er-token"} if auth is None else auth
-    configurations = [
-        SimpleNamespace(action=SimpleNamespace(value="auth"), data=data),
-        SimpleNamespace(action=SimpleNamespace(value="push_events"), data={}),
-    ]
-    details = SimpleNamespace(name=name, base_url=base_url, configurations=configurations)
+    summary = SimpleNamespace(id=f"id-{name}", name=name, type=SimpleNamespace(value=type_))
+    details = SimpleNamespace(
+        name=name,
+        type=SimpleNamespace(actions=[SimpleNamespace(value=value) for value in actions]),
+    )
     return summary, details
 
 
 @pytest.fixture
 def gundi(mocker):
-    """Stands in for the Gundi API: set ``destinations`` to (summary, details) pairs."""
+    """Stands in for the Gundi API. ``destinations`` holds (summary, details) pairs;
+    ``answers`` maps a destination id to the execute endpoint's response."""
     api = AsyncMock()
     api.__aenter__.return_value = api
+    api.integrations_endpoint = API
     api.destinations = [destination()]
+    api.answers = {}
+    api.executed = []
 
     async def connection(integration_id):
         return SimpleNamespace(destinations=[summary for summary, _ in api.destinations])
@@ -51,41 +45,28 @@ def gundi(mocker):
     async def details(integration_id):
         return next(d for summary, d in api.destinations if summary.id == integration_id)
 
+    async def post(url, data=None):
+        api.executed.append((url, data))
+        integration_id = url.split("/")[-5]
+        category = data["config_overrides"]["category"]
+        return api.answers.get(
+            integration_id,
+            httpx.Response(200, json={
+                "status": "created", "event_type": "olmoearth_detection",
+                "category": category, "geometry_type": "Polygon",
+            }),
+        )
+
+    def raise_for_status(response):
+        if response.is_error:
+            raise GundiAPIError(response.status_code, response.text)
+
     api.get_connection_details.side_effect = connection
     api.get_integration_details.side_effect = details
+    api._post.side_effect = post
+    api._raise_for_status = raise_for_status
     mocker.patch.object(event_type, "GundiClient", return_value=api)
     return api
-
-
-@pytest.fixture
-def site(monkeypatch):
-    """Stands in for EarthRanger: records requests and answers from ``state``."""
-    state = SimpleNamespace(requests=[], types={}, categories=CATEGORIES, create_status=201)
-
-    def route(request: httpx.Request) -> httpx.Response:
-        state.requests.append(request)
-        path = request.url.path
-        if path == "/oauth2/token":
-            return httpx.Response(200, json={"access_token": "from-login"})
-        if path == "/api/v1.0/activity/events/categories":
-            return httpx.Response(200, json={"data": state.categories})
-        if request.method == "POST" and path == "/api/v2.0/activity/eventtypes/":
-            if state.create_status >= 400:
-                return httpx.Response(state.create_status, json={"detail": "refused"})
-            body = json.loads(request.content)
-            state.types[body["value"]] = body
-            return httpx.Response(201, json={"data": body})
-        value = path.rsplit("/", 1)[-1]
-        if value in state.types:
-            return httpx.Response(200, json={"data": state.types[value]})
-        return httpx.Response(404, json={"status": {"code": 404}})
-
-    monkeypatch.setattr(
-        earthranger,
-        "_client",
-        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(route), **kwargs),
-    )
-    return state
 
 
 def test_event_type_is_picked_from_the_destination_and_can_still_be_typed():
@@ -108,12 +89,12 @@ def test_create_action_is_a_button_with_a_category_from_the_destination():
 
 
 def test_default_event_type_is_the_one_the_monitor_sends_and_shows_its_fields():
-    payload = event_type.event_type_payload("monitoring")
-    assert payload["value"] == PullEventsConfig.__fields__["event_type"].default
-    assert payload["category"] == "monitoring"
+    settings = event_type.event_type_settings("monitoring")
+    assert settings["value"] == PullEventsConfig.__fields__["event_type"].default
+    assert settings["category"] == "monitoring"
     # Detections are polygons.
-    assert payload["geometry_type"] == "Polygon"
-    form = json.loads(payload["schema"])  # the v2 API takes the form as a string
+    assert settings["geometry_type"] == "Polygon"
+    form = json.loads(settings["form_schema"])  # text, as the EarthRanger action declares it
     fields = set(form["json"]["properties"])
     assert {*FORM_FIELDS, FORM_START_TIME, FORM_END_TIME} <= fields
     assert {"site_id", "first_discovered_at", "change_date_precision"} <= fields
@@ -122,127 +103,96 @@ def test_default_event_type_is_the_one_the_monitor_sends_and_shows_its_fields():
 
 
 @pytest.mark.asyncio
-async def test_missing_event_type_is_created_in_the_chosen_category(gundi, site):
+async def test_event_type_is_created_by_the_earthranger_integration(gundi):
     result = await event_type.create_default_event_type("integration-1", "monitoring")
     assert result == {
         "event_type": "olmoearth_detection",
         "destinations": [
             {
                 "destination": "Reserve",
-                "url": SITE + "/",
                 "event_type": "olmoearth_detection",
                 "status": "created",
                 "category": "monitoring",
             }
         ],
     }
-    created = site.types["olmoearth_detection"]
-    assert (created["category"], created["geometry_type"]) == ("monitoring", "Polygon")
-    assert all(r.headers["authorization"] == "Bearer er-token" for r in site.requests)
-    # The saved token never comes back in the result.
-    assert "er-token" not in json.dumps(result)
+    ((url, body),) = gundi.executed
+    assert url == f"{API}/id-Reserve/actions/create_event_type/execute/"
+    assert body["run_in_background"] is False
+    assert body["config_overrides"] == event_type.event_type_settings("monitoring")
+    # Only the EarthRanger integration talks to EarthRanger: nothing here reads
+    # the destination's saved settings.
+    assert not hasattr(event_type, "find_config_for_action")
 
 
 @pytest.mark.asyncio
-async def test_existing_event_type_is_left_alone(gundi, site):
-    site.types["olmoearth_detection"] = {
-        "value": "olmoearth_detection", "category": "security", "geometry_type": "Polygon",
-    }
+async def test_existing_event_type_is_reported_as_found(gundi):
+    gundi.answers["id-Reserve"] = httpx.Response(200, json={
+        "status": "already_exists", "event_type": "olmoearth_detection",
+        "category": "security", "geometry_type": "Polygon",
+    })
     result = await event_type.create_default_event_type("integration-1", "monitoring")
     (outcome,) = result["destinations"]
     assert (outcome["status"], outcome["category"]) == ("already_exists", "security")
     assert "warning" not in outcome
-    assert [r.method for r in site.requests] == ["GET"]
 
 
 @pytest.mark.asyncio
-async def test_existing_point_event_type_is_flagged(gundi, site):
-    site.types["olmoearth_detection"] = {
-        "value": "olmoearth_detection", "category": "security", "geometry_type": "Point",
-    }
+@pytest.mark.parametrize("geometry", ["Point", None])
+async def test_existing_event_type_that_cannot_show_polygons_is_flagged(gundi, geometry):
+    gundi.answers["id-Reserve"] = httpx.Response(200, json={
+        "status": "already_exists", "event_type": "olmoearth_detection",
+        "category": "security", "geometry_type": geometry,
+    })
     result = await event_type.create_default_event_type("integration-1", "monitoring")
     assert "Polygon" in result["destinations"][0]["warning"]
 
 
 @pytest.mark.asyncio
-async def test_unknown_category_is_refused_before_anything_is_created(gundi, site):
-    with pytest.raises(IntegrationConfigurationError, match="monitoring, security"):
-        await event_type.create_default_event_type("integration-1", "wildlife")
-    assert not any(r.method == "POST" for r in site.requests)
-
-
-@pytest.mark.asyncio
-async def test_only_earthranger_destinations_are_touched(gundi, site):
-    gundi.destinations = [destination("Elsewhere", type_="smart_connect"), destination("Reserve")]
+async def test_only_earthranger_destinations_are_asked(gundi):
+    gundi.destinations = [
+        destination("Elsewhere", type_="smart_connect"), destination("Reserve"), destination("Park"),
+    ]
     result = await event_type.create_default_event_type("integration-1", "monitoring")
-    assert [d["destination"] for d in result["destinations"]] == ["Reserve"]
+    assert [d["destination"] for d in result["destinations"]] == ["Reserve", "Park"]
+    assert len(gundi.executed) == 2
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("unconnected", ["no connection", "no EarthRanger destination"])
-async def test_integration_without_an_earthranger_destination_is_told_to_connect(
-    gundi, site, unconnected
-):
+async def test_integration_without_an_earthranger_destination_is_told_to_connect(gundi, unconnected):
     if unconnected == "no connection":
         gundi.get_connection_details.side_effect = GundiAPIError(404, "not found")
     else:
         gundi.destinations = [destination("Elsewhere", type_="smart_connect")]
     with pytest.raises(IntegrationConfigurationError, match="no EarthRanger destination"):
         await event_type.create_default_event_type("integration-1", "monitoring")
-    assert site.requests == []
+    assert gundi.executed == []
 
 
 @pytest.mark.asyncio
-async def test_username_and_password_destination_logs_in_first(gundi, site):
-    gundi.destinations = [
-        destination(
-            auth={"authentication_type": "username_password", "username": "u", "password": "p"}
-        )
-    ]
-    result = await event_type.create_default_event_type("integration-1", "monitoring")
-    assert result["destinations"][0]["status"] == "created"
-    login, *calls = site.requests
-    assert login.url.path == "/oauth2/token" and b"grant_type=password" in login.content
-    assert all(r.headers["authorization"] == "Bearer from-login" for r in calls)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "auth",
-    [
-        {"authentication_type": "token", "token": ""},
-        {"authentication_type": "username_password", "username": "u", "password": ""},
-    ],
-)
-async def test_destination_without_credentials_is_a_configuration_problem(gundi, site, auth):
-    gundi.destinations = [destination(auth=auth)]
-    with pytest.raises(IntegrationConfigurationError, match="Reserve"):
+async def test_earthranger_integration_without_the_action_is_named_before_anything_runs(gundi):
+    """An EarthRanger integration type registered before the action existed."""
+    gundi.destinations = [destination(actions=("auth", "pull_events"))]
+    with pytest.raises(IntegrationConfigurationError, match="Reserve.*needs to be updated"):
         await event_type.create_default_event_type("integration-1", "monitoring")
-    assert site.requests == []
+    assert gundi.executed == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "status, error",
-    [(401, IntegrationAuthError), (403, IntegrationAuthError), (400, IntegrationBadResponseError)],
-)
-async def test_refusal_from_earthranger_names_the_destination(gundi, site, status, error):
-    site.create_status = status
-    with pytest.raises(error, match="Reserve") as raised:
+async def test_failure_at_the_destination_points_at_its_activity_log(gundi):
+    """Gundi says the action failed but not why; the reason is logged over there."""
+    gundi.answers["id-Reserve"] = httpx.Response(500, text="Internal Server Error")
+    with pytest.raises(event_type.EventTypeSetupError, match="Reserve.*activity log") as raised:
         await event_type.create_default_event_type("integration-1", "monitoring")
-    assert raised.value.status_code == status
-    assert "er-token" not in str(raised.value)
+    # Not blamed on OlmoEarth, and not something a rerun would fix by itself.
+    assert classify_error(raised.value).error_type != "bad_response"
+    assert is_retryable_failure(raised.value) is False
 
 
 @pytest.mark.asyncio
-async def test_unreachable_earthranger_is_a_connection_error(gundi, monkeypatch):
-    def refuse(request):
-        raise httpx.ConnectError("no route to host")
-
-    monkeypatch.setattr(
-        earthranger,
-        "_client",
-        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(refuse), **kwargs),
-    )
-    with pytest.raises(IntegrationConnectionError, match="Reserve"):
+@pytest.mark.parametrize("answer", [{"status": "started"}, {"detail": "queued"}, ["created"]])
+async def test_unclear_answer_is_not_reported_as_created(gundi, answer):
+    gundi.answers["id-Reserve"] = httpx.Response(200, json=answer)
+    with pytest.raises(event_type.EventTypeSetupError, match="no clear answer"):
         await event_type.create_default_event_type("integration-1", "monitoring")

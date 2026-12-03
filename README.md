@@ -208,9 +208,14 @@ Events form (default `olmoearth_detection`). There are two ways to set it up:
   A site that already has an event type with that value is left as it is; the result says
   so, and warns if that type does not take polygons. The category must already exist.
 
-To create the event type, the connector reads the destination's site URL and saved
-authentication from Gundi and calls EarthRanger with them. Nothing of it is stored in this
-connector, and the credentials need permission to add event types in EarthRanger.
+The EarthRanger integration does the creating. This connector asks Gundi to run that
+integration's `create_event_type` action at each connected EarthRanger site
+(`POST /v2/integrations/{id}/actions/create_event_type/execute/`), passing the default
+definition and the chosen category. The action runs with the destination's own saved
+credentials, which this connector never reads; they need permission to add event types.
+When the destination fails, Gundi reports only that it failed: the reason is in the
+EarthRanger integration's activity log. The EarthRanger integration type must include the
+action in the Gundi environment, or this connector says so and runs nothing.
 
 ## Code layout
 
@@ -221,8 +226,8 @@ connector, and the credentials need permission to add event types in EarthRanger
 - `app/actions/monitor.py`: submission, collection, pagination and delivery recovery.
 - `app/actions/monitor_state.py`: the persisted ledger (jobs, events, outbox) and monitor identity.
 - `app/actions/delivery.py`: one-shot Gundi delivery and acknowledgement check.
-- `app/actions/event_type.py`: creates the default event type at EarthRanger destinations.
-- `app/actions/earthranger.py`: the EarthRanger calls it makes, with no Gundi dependency.
+- `app/actions/event_type.py`: has Gundi run the EarthRanger integration's Create Event Type
+  action at each EarthRanger destination.
 - `app/actions/change_events.py`: date parsing, site IDs and event construction.
 
 Shared runner code in `app/services` comes from the upstream action-runner template and is

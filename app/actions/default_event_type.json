@@ -2,11 +2,9 @@
   "value": "olmoearth_detection",
   "display": "OlmoEarth Detection",
   "geometry_type": "Polygon",
-  "default_priority": 0,
-  "default_state": "active",
   "icon": "generic_rep",
-  "is_active": true,
-  "schema": {
+  "default_priority": 0,
+  "form_schema": {
     "json": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {

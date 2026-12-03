@@ -1,129 +1,124 @@
-"""Create the default EarthRanger event type at an integration's destinations."""
+"""Create the default EarthRanger event type at an integration's destinations.
+
+The EarthRanger integration does the creating, in its Create Event Type action.
+This connector asks Gundi to run that action at each connected EarthRanger site,
+so it never sees the site's credentials.
+"""
 
 import json
 from pathlib import Path
 
-from app.services.errors import (
-    IntegrationAuthError,
-    IntegrationBadResponseError,
-    IntegrationConfigurationError,
-    IntegrationConnectionError,
-)
+from app.services.errors import IntegrationConfigurationError, IntegrationError
 from app.services.gundi import GundiClient
-from app.services.utils import find_config_for_action
 from gundi_client_v2.errors import GundiAPIError
 
-from . import earthranger
-
-# Gundi's integration type for EarthRanger sites.
+# Gundi's integration type for EarthRanger sites, and its action that adds an event type.
 EARTHRANGER_TYPE = "earth_ranger"
-# The event type the monitor sends by default, with the form its events fill.
+CREATE_ACTION = "create_event_type"
+# The event type the monitor sends by default, with the form its events fill, laid
+# out as the settings of the EarthRanger action.
 DEFAULT_EVENT_TYPE = json.loads(
     (Path(__file__).parent / "default_event_type.json").read_text()
 )
 
 
-def event_type_payload(category: str) -> dict:
-    """The default event type as EarthRanger's v2 API takes it, in ``category``."""
+class EventTypeSetupError(IntegrationError):
+    """An EarthRanger destination did not create the event type.
+
+    Not a bad response: that category names the provider (OlmoEarth) in the
+    activity log, and the failure is on the destination's side.
+    """
+
+    default_title = "EarthRanger did not create the event type"
+
+
+def event_type_settings(category: str) -> dict:
+    """The default event type as the EarthRanger action's settings, in ``category``."""
     return {
         **DEFAULT_EVENT_TYPE,
         "category": category,
-        # The v2 API takes the form as a JSON document in a string.
-        "schema": json.dumps(DEFAULT_EVENT_TYPE["schema"], indent=2),
+        # Sent as text, which is how the action's form declares it.
+        "form_schema": json.dumps(DEFAULT_EVENT_TYPE["form_schema"]),
     }
 
 
-async def _token(name: str, base_url: str, auth: dict) -> str:
-    if auth.get("authentication_type") == "username_password":
-        if not auth.get("username") or not auth.get("password"):
-            raise IntegrationConfigurationError(
-                f"The EarthRanger destination {name} has no username and password saved."
-            )
-        return await earthranger.login(base_url, auth["username"], auth["password"])
-    if not auth.get("token"):
-        raise IntegrationConfigurationError(
-            f"The EarthRanger destination {name} has no token saved."
-        )
-    return auth["token"]
+async def _run_action(gundi: GundiClient, integration_id: str, action: str, settings: dict) -> dict:
+    """Have Gundi run ``action`` at another integration and return its result.
+
+    gundi-client-v2 has no method for the execute endpoint yet, so this goes
+    through the client's request helper, which adds the runner's credentials.
+    """
+    response = await gundi._post(
+        f"{gundi.integrations_endpoint}/{integration_id}/actions/{action}/execute/",
+        data={"run_in_background": False, "config_overrides": settings},
+    )
+    gundi._raise_for_status(response)
+    return response.json()
 
 
-async def earthranger_destinations(integration_id: str) -> list[dict]:
-    """Name, URL and saved authentication of each EarthRanger site the integration feeds."""
-    async with GundiClient() as gundi:
-        try:
-            connection = await gundi.get_connection_details(integration_id)
-        except GundiAPIError as exc:
-            if exc.status_code != 404:
-                raise
-            connection = None
-        found = []
-        for destination in (connection and connection.destinations) or []:
-            if getattr(destination.type, "value", None) != EARTHRANGER_TYPE:
-                continue
-            details = await gundi.get_integration_details(destination.id)
-            auth = find_config_for_action(details.configurations, "auth")
-            if not details.base_url or not auth:
-                raise IntegrationConfigurationError(
-                    f"The EarthRanger destination {details.name} has no site URL or "
-                    "authentication saved."
-                )
-            found.append(
-                {"name": details.name, "base_url": details.base_url, "auth": auth.data}
-            )
-    if not found:
+async def _earthranger_destinations(gundi: GundiClient, integration_id: str) -> list:
+    """The EarthRanger sites the integration feeds, as Gundi describes them."""
+    try:
+        connection = await gundi.get_connection_details(integration_id)
+    except GundiAPIError as exc:
+        if exc.status_code != 404:
+            raise
+        connection = None
+    sites = [
+        destination
+        for destination in (connection and connection.destinations) or []
+        if getattr(destination.type, "value", None) == EARTHRANGER_TYPE
+    ]
+    if not sites:
         raise IntegrationConfigurationError(
             "This integration has no EarthRanger destination. Connect it to one first."
         )
-    return found
+    return sites
 
 
-async def _create_at(destination: dict, category: str) -> dict:
-    name, base_url = destination["name"], destination["base_url"]
-    wanted = event_type_payload(category)
-    result = {"destination": name, "url": base_url, "event_type": wanted["value"]}
-    token = await _token(name, base_url, destination["auth"])
-    async with earthranger.EarthRangerSite(base_url, token) as site:
-        existing = await site.event_type(wanted["value"])
-        if existing is not None:
-            result.update(status="already_exists", category=existing.get("category"))
-            if existing.get("geometry_type") != wanted["geometry_type"]:
-                # Detections are polygons; a point event type cannot show them.
-                result["warning"] = (
-                    f"The existing event type takes {existing.get('geometry_type')} "
-                    f"geometry; detections need {wanted['geometry_type']}."
-                )
-            return result
-        categories = {c.get("value"): c.get("display") for c in await site.event_categories()}
-        if category not in categories:
-            raise IntegrationConfigurationError(
-                f"{name} has no event category '{category}'. Its categories are: "
-                f"{', '.join(sorted(str(value) for value in categories))}."
-            )
-        await site.create_event_type(wanted)
-    result.update(status="created", category=category)
+async def _create_at(gundi: GundiClient, destination, settings: dict) -> dict:
+    name = destination.name
+    details = await gundi.get_integration_details(destination.id)
+    if CREATE_ACTION not in {action.value for action in details.type.actions or []}:
+        raise IntegrationConfigurationError(
+            f"The EarthRanger integration {name} has no Create Event Type action. "
+            "The EarthRanger integration type needs to be updated in this Gundi environment."
+        )
+    try:
+        outcome = await _run_action(gundi, str(destination.id), CREATE_ACTION, settings)
+    except GundiAPIError as exc:
+        # Gundi passes on that the action failed, not why. The EarthRanger
+        # integration records the reason in its own activity log.
+        raise EventTypeSetupError(
+            f"The EarthRanger integration {name} could not create the event type "
+            f"(HTTP {exc.status_code} from Gundi). Its activity log has the reason; an "
+            "unknown event category and missing permissions are the usual ones."
+        ) from exc
+    if not isinstance(outcome, dict) or outcome.get("status") not in ("created", "already_exists"):
+        raise EventTypeSetupError(
+            f"The EarthRanger integration {name} gave no clear answer about the event type."
+        )
+    result = {
+        "destination": name,
+        "event_type": settings["value"],
+        "status": outcome["status"],
+        "category": outcome.get("category"),
+    }
+    if outcome["status"] == "already_exists" and outcome.get("geometry_type") != settings["geometry_type"]:
+        # Detections are polygons; a point event type cannot show them.
+        result["warning"] = (
+            f"The existing event type takes {outcome.get('geometry_type') or 'point'} "
+            f"geometry; detections need {settings['geometry_type']}."
+        )
     return result
 
 
 async def create_default_event_type(integration_id: str, category: str) -> dict:
     """Create the default event type at every EarthRanger destination that lacks it."""
-    results = []
-    for destination in await earthranger_destinations(integration_id):
-        name = destination["name"]
-        try:
-            results.append(await _create_at(destination, category))
-        except earthranger.EarthRangerUnreachable as exc:
-            raise IntegrationConnectionError(
-                f"Could not reach the EarthRanger destination {name}: {exc}"
-            ) from exc
-        except earthranger.EarthRangerError as exc:
-            if exc.status_code in (401, 403):
-                raise IntegrationAuthError(
-                    f"The EarthRanger destination {name} refused its saved credentials, or "
-                    f"they may not manage event types (HTTP {exc.status_code}).",
-                    status_code=exc.status_code,
-                ) from exc
-            raise IntegrationBadResponseError(
-                f"The EarthRanger destination {name} did not accept the event type: {exc}",
-                status_code=exc.status_code,
-            ) from exc
-    return {"event_type": DEFAULT_EVENT_TYPE["value"], "destinations": results}
+    settings = event_type_settings(category)
+    async with GundiClient() as gundi:
+        results = [
+            await _create_at(gundi, destination, settings)
+            for destination in await _earthranger_destinations(gundi, integration_id)
+        ]
+    return {"event_type": settings["value"], "destinations": results}

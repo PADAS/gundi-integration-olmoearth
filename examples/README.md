@@ -20,8 +20,7 @@ token authenticates requests to OlmoEarth. They are separate credentials.
 The all-zero-prefixed UUIDs and small polygon in `lcc-monitor.json` are sample
 values, not actual partner resources. `event_type` must match the configured
 Gundi/EarthRanger route. EarthRanger destination credentials belong in that Gundi
-route/destination, not in this connector; the Create EarthRanger Event Type action reads
-them from Gundi when it runs.
+route/destination, not in this connector.
 
 Save Submit LCC Predictions with `run_on_schedule` disabled until the pilot is
 ready. The `run_on_schedule` field in the Collect configuration only controls
