@@ -5,7 +5,7 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, root_validator
 
 from .configurations import PullEventsConfig
 
@@ -41,13 +41,25 @@ class Job(BaseModel):
     changes_since: Optional[date] = None
     viewer_config_id: Optional[str] = None
     viewer_publish_failures: int = 0
-    # When publishing to the viewer first failed transiently; starts the give-up window.
+    # When publishing to the viewer first failed; with the failure count it decides
+    # when to give up on the viewer link.
     viewer_publish_failed_at: Optional[datetime] = None
     include_thumbnails: bool = False
     result_id: Optional[str] = None
     status: JobStatus = JobStatus.PENDING
     offset: int = 0
     error: Optional[str] = None
+
+    @root_validator
+    def _date_failures_saved_without_a_time(cls, values):
+        """Jobs saved before the failure time was recorded count from submission.
+
+        Otherwise a job that had nearly used the old run-count budget would wait a
+        whole new window. Submission is the earliest the first failure can have been.
+        """
+        if values.get("viewer_publish_failures") and values.get("viewer_publish_failed_at") is None:
+            values["viewer_publish_failed_at"] = values.get("submitted_at")
+        return values
 
 
 class SiteRecord(BaseModel):

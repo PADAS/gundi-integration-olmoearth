@@ -51,11 +51,14 @@ IMAGERY_LAG_DAYS = 14
 # A prediction still unfinished this long after submission (stalled, or in a status
 # the monitor does not know) fails its job, so the monitor moves on to the next slot.
 MAX_PREDICTION_WAIT = timedelta(days=3)
-# How long publishing to the viewer may keep failing transiently before events go
-# out without the viewer link. Measured from the first failure, not counted in
-# runs: PubSub redelivers a failed run within seconds to minutes, so a count
-# would be spent inside one short outage.
+# Publishing to the viewer may keep failing transiently until both limits are
+# passed; then events go out without the viewer link. Neither is enough alone.
+# PubSub redelivers a failed run within seconds to minutes, so a count would be
+# spent inside one short outage. Time since the first failure says nothing about
+# how often publishing was tried: runs that fail earlier, or a paused
+# integration, let it pass with one attempt made.
 VIEWER_PUBLISH_WAIT = timedelta(hours=40)
+VIEWER_PUBLISH_ATTEMPTS = 10
 # The action id that collection logs under in the portal.
 COLLECT_ACTION = "pull_events"
 
@@ -316,8 +319,9 @@ class Monitor:
 
         Events link to the viewer only once it holds the prediction. Transient
         failures stop collection so the next run retries. A permanent failure, or
-        transient ones lasting VIEWER_PUBLISH_WAIT, drops the job's viewer link
-        rather than its events: the viewer is optional, the detections are not.
+        at least VIEWER_PUBLISH_ATTEMPTS transient ones over VIEWER_PUBLISH_WAIT,
+        drops the job's viewer link rather than its events: the viewer is optional,
+        the detections are not.
         """
         try:
             await self._add_to_viewer_locked(job, result_id)
@@ -326,7 +330,11 @@ class Monitor:
             if job.viewer_publish_failed_at is None:
                 job.viewer_publish_failed_at = self.now
             waited = self.now - job.viewer_publish_failed_at
-            if is_transient(exc) and waited < VIEWER_PUBLISH_WAIT:
+            keep_trying = (
+                waited < VIEWER_PUBLISH_WAIT
+                or job.viewer_publish_failures < VIEWER_PUBLISH_ATTEMPTS
+            )
+            if is_transient(exc) and keep_trying:
                 await self.save()
                 raise
             await log_action_activity(

@@ -4,7 +4,7 @@ from typing import Optional
 
 import stamina
 
-from app.services.errors import IntegrationError
+from app.services.errors import IntegrationBadResponseError, IntegrationError
 from app.services.gundi import (  # app.settings loads before gundi_client_v2
     GUNDI_API_RETRY,
     GundiClient,
@@ -37,7 +37,9 @@ async def get_gundi_client(integration_id: str) -> GundiDataSenderClient:
     async with GundiClient() as gundi:
         api_key = await gundi.get_integration_api_key(integration_id=str(integration_id))
     if not api_key:
-        raise GundiDeliveryError(
+        # A lookup that came back empty, not a rejection of anything sent: left
+        # retryable so the runner redelivers the run.
+        raise IntegrationBadResponseError(
             f"Gundi returned no API key for integration {integration_id}."
         )
     return GundiDataSenderClient(integration_api_key=api_key)
