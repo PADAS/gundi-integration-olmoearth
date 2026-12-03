@@ -14,9 +14,10 @@ from app.services.errors import (
     IntegrationConfigurationError,
     IntegrationError,
 )
+from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
 
-from .change_events import InvalidFeatureError, classify, prepare_event
+from .change_events import InvalidFeatureError, classify, observe, prepare_event
 from .client import (
     FeatureSearchRequest,
     KeywordFilter,
@@ -352,7 +353,11 @@ class Monitor:
                 "sent again; the page stays in the outbox. First reasons: "
                 f"{rejected[min(rejected)]}; {again.rejected[min(again.rejected)]}"
             ) from again
-        except Exception:
+        except Exception as exc:
+            if is_retryable_failure(exc):
+                # The runner redelivers this run within seconds; a warning on
+                # every attempt would only repeat itself.
+                raise
             # The failure itself says nothing about the events the first answer
             # blamed, and they are what keeps the page from going through.
             try:
@@ -378,8 +383,40 @@ class Monitor:
             }
             for index, reason in sorted(rejected.items())
         ]
+        self._take_out_of_sites(box, job, [box.events[index] for index in rejected], kept)
         box.events = kept
         return acknowledgements, refused
+
+    def _take_out_of_sites(
+        self, box: Outbox, job: Job, dropped: list[dict], kept: list[dict]
+    ) -> None:
+        """Undo what the dropped events recorded at their sites.
+
+        The page's site records were saved as if every event would be delivered.
+        A site that only a dropped event reported must not count as alerted, or its
+        next detection goes out as seen before. Each affected site goes back to its
+        record from before the page, and the page's kept events are counted again.
+        """
+        if box.sites_before is None:
+            return
+        for site in {event["event_details"]["site_id"] for event in dropped}:
+            if site not in box.sites_before:
+                continue
+            before = box.sites_before[site]
+            if before is None:
+                self.state.sites.pop(site, None)
+            else:
+                self.state.sites[site] = before.copy(deep=True)
+            for event in kept:
+                details = event["event_details"]
+                if details["site_id"] == site:
+                    observe(
+                        self.state.sites,
+                        site,
+                        details["post_change"],
+                        job,
+                        datetime.fromisoformat(details["first_discovered_at"]),
+                    )
 
     async def flush_outbox(self) -> list[dict]:
         """Deliver and commit the pending page, if any; return the events it sent.
@@ -584,12 +621,18 @@ class Monitor:
             await self._stop_job(job, JobStatus.FAILED, f"At offset {job.offset}: {exc}")
             raise
         # The site records are saved with the outbox, which is resent until delivered,
-        # so they cannot run ahead of what is sent. The exception is an event set
-        # aside because Gundi rejected it: its site stays recorded as seen.
+        # so they cannot run ahead of what is sent. An event set aside because Gundi
+        # rejected it is taken back out of them, from the records kept here.
+        touched = {event["event_details"]["site_id"] for event in events}
+        sites_before = {
+            site: self.state.sites[site].copy(deep=True) if site in self.state.sites else None
+            for site in touched
+        }
         self.state.sites = sites
         self.state.outbox = Outbox(
             job_name=job.name,
             events=events,
+            sites_before=sites_before,
             next_offset=job.offset + len(response.records),
             # A short page proves exhaustion. ES totals can be lower bounds at 10,000.
             complete=len(response.records) < query.limit,

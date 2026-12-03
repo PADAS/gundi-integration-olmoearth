@@ -83,6 +83,10 @@ class Outbox(BaseModel):
     events: list[dict]
     next_offset: int
     complete: bool
+    # The record of each site this page's events touch, as it was before the page
+    # (None for a site the page added), so an event set aside can be taken back
+    # out of the site records. None on an outbox saved before this was kept.
+    sites_before: Optional[dict[str, Optional[SiteRecord]]] = None
 
 
 class ThumbnailDelivery(BaseModel):

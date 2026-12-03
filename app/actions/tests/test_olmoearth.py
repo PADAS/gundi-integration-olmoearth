@@ -901,7 +901,11 @@ async def test_rejected_event_is_set_aside_and_the_rest_of_the_page_delivered(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "resend",
-    [httpx.ReadTimeout("lost acknowledgement"), GundiRejectedEvents({0: "invalid"})],
+    [
+        httpx.ReadTimeout("lost acknowledgement"),
+        GundiAPIError(400, "not a per-event answer"),
+        GundiRejectedEvents({0: "invalid"}),
+    ],
 )
 async def test_nothing_is_set_aside_unless_gundi_accepts_the_rest(
     config, api, store, activity_log, resend
@@ -919,11 +923,17 @@ async def test_nothing_is_set_aside_unless_gundi_accepts_the_rest(
         assert is_retryable_failure(raised.value) is False
         assert not [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
     else:
-        # The failure keeps its own type; a warning carries the first answer's reason.
+        # The failure keeps its own type.
         with pytest.raises(type(resend)):
             await monitor.collect()
-        (warning,) = [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
-        assert "stays in the outbox" in warning.args[2] and "no lat" in warning.args[2]
+        warnings = [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
+        if is_retryable_failure(resend):
+            # The runner redelivers within seconds; no warning per attempt.
+            assert isinstance(resend, httpx.ReadTimeout) and not warnings
+        else:
+            # A warning carries the first answer's reason.
+            (warning,) = warnings
+            assert "stays in the outbox" in warning.args[2] and "no lat" in warning.args[2]
     activity_log.reset_mock()
     assert monitor.sender.send.await_count == 2
     assert len(store.value["outbox"]["events"]) == 2
@@ -947,6 +957,78 @@ async def test_nothing_is_set_aside_unless_gundi_accepts_the_rest(
             "reason": "invalid",
         }
     ]
+
+
+FAR_AREA = {
+    "type": "Polygon",
+    "coordinates": [[[30.0, 10.0], [30.01, 10.0], [30.01, 10.01], [30.0, 10.01], [30.0, 10.0]]],
+}
+
+
+@pytest.mark.asyncio
+async def test_site_only_a_set_aside_event_reported_is_not_recorded_as_seen(
+    config, api, store, monkeypatch
+):
+    """Otherwise the site's next detection would go out as seen before, and no
+    new-site alert would ever be sent for it."""
+    monkeypatch.setattr(monitor_module, "FEATURE_PAGE_SIZE", 4)
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature("near"), feature("far", geometry=FAR_AREA)])
+    monitor.sender.send.side_effect = [
+        GundiRejectedEvents({1: "invalid"}),
+        [{"object_id": "e1"}],
+    ]
+    await monitor.collect()
+    near, far = (e["event_details"]["site_id"] for e in monitor.sender.send.call_args_list[0].args[0])
+    assert near != far
+    assert list(store.value["sites"]) == [near]
+    monitor.sender.send.side_effect = None
+    result = await run_second_prediction(
+        monitor, config, api, [feature("far-again", geometry=FAR_AREA)]
+    )
+    assert result["detections_by_kind"] == {"new_site": 1}
+
+
+@pytest.mark.asyncio
+async def test_set_aside_event_at_a_shared_site_leaves_the_kept_events_record(
+    config, api, store, monkeypatch
+):
+    """Two detections at one site, one refused: the site is still recorded, by the
+    kept one, and only the change type the refused one alone reported is undone."""
+    monkeypatch.setattr(monitor_module, "FEATURE_PAGE_SIZE", 4)
+    config = PullEventsConfig(
+        **{**json.loads(config.json()), "post_change_types": ["mining", "new_road"]}
+    )
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page(
+        [feature("f1"), feature("f2", change_type="new_road")]
+    )
+    monitor.sender.send.side_effect = [
+        GundiRejectedEvents({1: "invalid"}),
+        [{"object_id": "e1"}],
+    ]
+    await monitor.collect()
+    (record,) = store.value["sites"].values()
+    assert list(record["change_types"]) == ["mining"]
+    assert record["predictions"] == 1
+
+
+@pytest.mark.asyncio
+async def test_set_aside_at_a_known_site_restores_its_earlier_record(config, api, store):
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature()])
+    await monitor.collect()
+    (before,) = copy.deepcopy(list(store.value["sites"].values()))
+    monitor.sender.send.side_effect = [
+        GundiRejectedEvents({1: "invalid"}),
+        [{"object_id": "e1"}],
+    ]
+    await run_second_prediction(
+        monitor, config, api, [feature("far", geometry=FAR_AREA), feature("again")]
+    )
+    sites = store.value["sites"]
+    assert len(sites) == 2
+    assert before in sites.values()  # as if the second prediction never saw the site
 
 
 @pytest.mark.asyncio
@@ -1082,11 +1164,11 @@ async def test_failed_log_of_a_failed_resend_keeps_the_resend_failure(
     api.search_features.return_value = page([feature("f1"), feature("f2")])
     monitor.sender.send.side_effect = [
         GundiRejectedEvents({0: "no lat"}),
-        httpx.ReadTimeout("lost acknowledgement"),
+        GundiAPIError(400, "not a per-event answer"),
     ]
     activity_log.side_effect = RuntimeError("publish failed")
     with caplog.at_level("ERROR", logger=monitor_module.__name__):
-        with pytest.raises(httpx.ReadTimeout):
+        with pytest.raises(GundiAPIError):
             await monitor.collect()
     assert "no lat" in caplog.text
     assert len(store.value["outbox"]["events"]) == 2

@@ -158,8 +158,9 @@ aside for good: a rejected event is rejected again every time, so resending it w
 back its whole page. Set-aside events are not delivered. The run result counts them
 (`events_rejected` for the run, `events_rejected_total` for the job) and warnings in the
 activity log list every one's `external_event_id` with Gundi's reason. The same list is kept
-on the job in the saved state (`set_aside`), so it survives a lost log entry. Their sites are
-still recorded as seen.
+on the job in the saved state (`set_aside`), so it survives a lost log entry. What a set-aside
+event recorded at its site is undone, so a site that only it reported is not counted as seen
+and its next detection still goes out as a new site.
 
 Nothing is set aside, and the page stays whole in the outbox, when the evidence does not
 point at the events themselves:
