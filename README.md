@@ -152,13 +152,17 @@ that the runner does not hand back to PubSub for redelivery: a redelivery would 
 whole page within seconds, accepted events included. The page waits for the next scheduled
 collection instead. Failures to reach Gundi at all are still redelivered.
 
-When Gundi's answer says which events it will not take, the monitor sets those events aside
-and delivers the rest of the page in the same run. A rejected event is rejected again every
-time, so resending it would hold back its whole page for good. Set-aside events are not
-delivered: the job counts them (`events_rejected` in the run result) and a warning in the
-activity log lists their `external_event_id` and Gundi's reason. Their sites are still
-recorded as seen. A rejection that names no event (any refusal other than a per-event
-validation answer) leaves the page in the outbox as before.
+When Gundi refuses a batch and its answer says which events it will not take, the monitor
+sets those events aside and sends the rest of the page again in the same run. A rejected
+event is rejected again every time, so resending it would hold back its whole page for good.
+Set-aside events are not delivered: the run result counts them (`events_rejected` for the
+run, `events_rejected_total` for the job) and warnings in the activity log list every one's
+`external_event_id` with Gundi's reason. Their sites are still recorded as seen.
+
+Two cases leave the page in the outbox as before. One is a refusal that names no event
+(anything other than a per-event validation answer). The other is a page of two or more
+events that Gundi rejects in full: that points at the event type or the connector, not at
+one bad event, so the run fails and the events wait for a fix.
 
 The page budget pauses with a saved offset. Reaching Elasticsearch's 10,000-feature window
 marks the job `needs_export`; it is never reported complete, but later scheduled runs

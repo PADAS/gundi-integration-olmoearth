@@ -31,23 +31,16 @@ class GundiDeliveryError(IntegrationError):
 
 
 class GundiRejectedEvents(GundiDeliveryError):
-    """Gundi named the events of a batch it will not take.
+    """Gundi refused a batch and named the events it will not take.
 
     ``rejected`` maps each such event's position in the batch to Gundi's reason.
-    ``acknowledgements`` holds the answers for the other events, in batch order,
-    when Gundi stored them in the same call. It is None when Gundi refused the
-    whole batch because of the rejected ones, so the others still have to be sent.
+    Nothing of the batch was stored, so the other events still have to be sent.
     """
 
     default_title = "Gundi rejected some events"
 
-    def __init__(
-        self,
-        rejected: dict[int, str],
-        acknowledgements: Optional[list[dict]] = None,
-    ):
+    def __init__(self, rejected: dict[int, str]):
         self.rejected = rejected
-        self.acknowledgements = acknowledgements
         super().__init__(f"Gundi rejected {len(rejected)} event(s) of the batch.")
 
 
@@ -121,25 +114,15 @@ class GundiEventSender:
             if rejected:
                 raise GundiRejectedEvents(rejected) from exc
             raise
+        # An "errors" entry in an accepted answer is not known to be final, so it
+        # is not treated as a rejection: the whole batch is sent again.
         if (
             not isinstance(response, list)
             or len(response) != len(events)
-            or any(not isinstance(item, dict) for item in response)
+            or any(not isinstance(item, dict) or item.get("errors") for item in response)
         ):
             raise GundiDeliveryError(
                 "Gundi did not acknowledge every event; the batch will be sent again."
-            )
-        rejected = {
-            index: _reason(item["errors"])
-            for index, item in enumerate(response)
-            if item.get("errors")
-        }
-        if rejected:
-            raise GundiRejectedEvents(
-                rejected,
-                acknowledgements=[
-                    item for index, item in enumerate(response) if index not in rejected
-                ],
             )
         return response
 

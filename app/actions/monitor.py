@@ -2,6 +2,7 @@
 
 import asyncio
 import calendar
+import logging
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
@@ -27,7 +28,7 @@ from .client import (
     is_transient,
 )
 from .configurations import Cadence, PullEventsConfig
-from .delivery import GundiEventSender, GundiRejectedEvents
+from .delivery import GundiDeliveryError, GundiEventSender, GundiRejectedEvents
 from .imagery import select_thumbnail
 from .monitor_state import (
     ACTIVE_JOB_STATUSES,
@@ -59,10 +60,12 @@ MAX_PREDICTION_WAIT = timedelta(days=3)
 # integration, let it pass with one attempt made.
 VIEWER_PUBLISH_WAIT = timedelta(hours=40)
 VIEWER_PUBLISH_ATTEMPTS = 10
-# How many set-aside events one activity-log entry names.
-REJECTIONS_LOGGED = 20
+# How many set-aside events one activity-log entry names; more go in further entries.
+REJECTIONS_PER_LOG_ENTRY = 20
 # The action id that collection logs under in the portal.
 COLLECT_ACTION = "pull_events"
+
+logger = logging.getLogger(__name__)
 
 
 def schedule_slot(config: PullEventsConfig, index: int) -> date:
@@ -110,6 +113,8 @@ class Monitor:
         self.sender = sender
         self.now = now.astimezone(timezone.utc)
         self.state: MonitorState
+        # Events this run set aside because Gundi rejected them.
+        self.rejected = 0
 
     async def load(self):
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
@@ -294,20 +299,31 @@ class Monitor:
         ]
         box.events = [e for index, e in enumerate(box.events) if index not in rejected]
         job.rejected_events += len(refused)
+        self.rejected += len(refused)
         # Saved before anything else is sent, so no later run posts these again.
         await self.save()
-        await log_action_activity(
-            self.integration_id,
-            COLLECT_ACTION,
-            f"Gundi rejected {len(refused)} event(s) of prediction {job.prediction_id}; "
-            "they were not delivered. The rest of the page is unaffected.",
-            level=LogLevel.WARNING,
-            data={
-                "job": job.name,
-                "prediction_id": job.prediction_id,
-                "rejected": refused[:REJECTIONS_LOGGED],
-            },
-        )
+        try:
+            for start in range(0, len(refused), REJECTIONS_PER_LOG_ENTRY):
+                await log_action_activity(
+                    self.integration_id,
+                    COLLECT_ACTION,
+                    f"Gundi rejected {len(refused)} event(s) of prediction "
+                    f"{job.prediction_id}; they were not delivered.",
+                    level=LogLevel.WARNING,
+                    data={
+                        "job": job.name,
+                        "prediction_id": job.prediction_id,
+                        "listed_from": start + 1,
+                        "rejected": refused[start:start + REJECTIONS_PER_LOG_ENTRY],
+                    },
+                )
+        except Exception:
+            # The events are already out of the page; a failed log entry must not
+            # fail the run, and this is then the only record of them.
+            logger.exception(
+                "Could not log the events Gundi rejected for prediction %s: %s",
+                job.prediction_id, refused,
+            )
 
     async def flush_outbox(self) -> list[dict]:
         """Deliver and commit the pending page, if any; return the events it sent.
@@ -315,7 +331,8 @@ class Monitor:
         Delivery is at least once: if the POST fails, or its response is lost, the
         page stays in the outbox and is sent again on the next run. Each event keeps
         its external_event_id, so a rare duplicate is recognizable. Events Gundi
-        names as rejected are set aside, and the rest of the page is delivered.
+        names as rejected are set aside and the rest of the page is sent again,
+        unless Gundi rejected the whole page.
         """
         box = self.state.outbox
         if box is None:
@@ -328,11 +345,16 @@ class Monitor:
                 acknowledgements = await self.sender.send(box.events)
                 break
             except GundiRejectedEvents as exc:
+                if len(box.events) > 1 and len(exc.rejected) == len(box.events):
+                    # Every event refused points at the event type or the connector,
+                    # not at one bad event. Setting the page aside would lose the
+                    # whole prediction's alerts, so it stays for a fix.
+                    raise GundiDeliveryError(
+                        f"Gundi rejected all {len(box.events)} events of a page of "
+                        f"prediction {job.prediction_id}; the page stays in the outbox. "
+                        f"First reason: {exc.rejected[0]}"
+                    ) from exc
                 await self._set_aside(box, job, exc.rejected)
-                if exc.acknowledgements is not None:
-                    # Gundi stored the others in the same call.
-                    acknowledgements = exc.acknowledgements
-                    break
         if box.events and job.include_thumbnails:
             await self._queue_thumbnails(box.events, acknowledgements)
         job.offset = box.next_offset
@@ -561,6 +583,7 @@ class Monitor:
             await self.save()
 
     async def collect(self) -> dict:
+        self.rejected = 0
         await self.load()
         sent = list(await self.flush_outbox())
         pages = 0
@@ -575,6 +598,8 @@ class Monitor:
         kinds = Counter(event["event_details"]["detection_kind"] for event in sent)
         return {
             "events_sent": len(sent),
+            # This run only, like events_sent; the job keeps its own total.
+            "events_rejected": self.rejected,
             "thumbnails_pending": len(self.state.thumbnails),
             "detections_by_kind": dict(kinds),
             "pages_read": pages,
@@ -584,7 +609,7 @@ class Monitor:
                 "prediction_id": job.prediction_id,
                 "status": job.status.value,
                 "offset": job.offset,
-                "events_rejected": job.rejected_events,
+                "events_rejected_total": job.rejected_events,
                 "error": job.error,
             },
         }

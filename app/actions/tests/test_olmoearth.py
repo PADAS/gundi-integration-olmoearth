@@ -834,7 +834,6 @@ async def test_event_sender_names_the_events_a_refused_batch_blames(mocker):
         await sender.send([{"title": "good"}, {"title": "bad"}])
     assert list(raised.value.rejected) == [1]
     assert "lat" in raised.value.rejected[1]
-    assert raised.value.acknowledgements is None
     assert is_retryable_failure(raised.value) is False
 
 
@@ -858,14 +857,13 @@ async def test_event_sender_leaves_other_refusals_as_they_are(mocker, refusal):
 
 
 @pytest.mark.asyncio
-async def test_event_sender_keeps_the_answers_of_events_stored_beside_a_rejected_one(mocker):
-    sender = sender_answering(
-        mocker, return_value=[{"object_id": "a"}, {"errors": ["no"]}, {"object_id": "c"}]
-    )
-    with pytest.raises(GundiRejectedEvents) as raised:
-        await sender.send([{"title": "a"}, {"title": "b"}, {"title": "c"}])
-    assert raised.value.rejected == {1: '["no"]'}
-    assert raised.value.acknowledgements == [{"object_id": "a"}, {"object_id": "c"}]
+async def test_errors_in_an_accepted_answer_are_resent_not_set_aside(mocker):
+    """Only a refused batch names events for good; an "errors" entry in a 2xx
+    answer may be temporary, so the batch is sent again as a whole."""
+    sender = sender_answering(mocker, return_value=[{"object_id": "a"}, {"errors": ["no"]}])
+    with pytest.raises(GundiDeliveryError) as raised:
+        await sender.send([{"title": "a"}, {"title": "b"}])
+    assert not isinstance(raised.value, GundiRejectedEvents)
 
 
 @pytest.mark.asyncio
@@ -882,11 +880,13 @@ async def test_rejected_event_is_set_aside_and_the_rest_of_the_page_delivered(
     first, second = (call.args[0] for call in monitor.sender.send.call_args_list)
     assert len(first) == 2 and second == first[1:]
     assert result["events_sent"] == 1
-    assert result["job"]["events_rejected"] == 1
+    assert result["events_rejected"] == 1
+    assert result["job"]["events_rejected_total"] == 1
     assert store.value["outbox"] is None
     assert store.value["jobs"][0]["offset"] == 2
     (warning,) = [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
     assert warning.kwargs["level"] == monitor_module.LogLevel.WARNING
+    assert "unaffected" not in warning.args[2]
     assert warning.kwargs["data"]["rejected"] == [
         {
             "external_event_id": first[0]["event_details"]["external_event_id"],
@@ -916,38 +916,97 @@ async def test_set_aside_events_are_not_posted_again_after_a_failed_resend(confi
     assert len(resent) == 3
     assert resent[2].args[0] == resent[1].args[0]
     assert result["events_sent"] == 1
-    assert result["job"]["events_rejected"] == 1
+    # The rejection was an earlier run's: this run set nothing aside.
+    assert result["events_rejected"] == 0
+    assert result["job"]["events_rejected_total"] == 1
     assert store.value["outbox"] is None
 
 
 @pytest.mark.asyncio
-async def test_page_whose_every_event_is_rejected_still_advances(config, api, store):
+async def test_fully_rejected_page_stays_in_the_outbox(config, api, store, activity_log):
+    """Every event refused looks like a wrong event type or a connector fault, not
+    one bad event: nothing is set aside and the run fails without redelivery."""
     monitor = await seed(config, api, store)
     api.search_features.return_value = page([feature("f1"), feature("f2")])
-    monitor.sender.send.side_effect = GundiRejectedEvents({0: "invalid", 1: "invalid"})
-    result = await monitor.collect()
+    monitor.sender.send.side_effect = GundiRejectedEvents({0: "bad type", 1: "bad type"})
+    with pytest.raises(GundiDeliveryError, match="all 2 events.*bad type") as raised:
+        await monitor.collect()
+    assert not isinstance(raised.value, GundiRejectedEvents)
+    assert is_retryable_failure(raised.value) is False
     monitor.sender.send.assert_awaited_once()
-    assert result["events_sent"] == 0
-    assert result["job"]["events_rejected"] == 2
-    assert store.value["outbox"] is None
-    assert store.value["jobs"][0]["offset"] == 2
+    assert len(store.value["outbox"]["events"]) == 2
+    assert store.value["jobs"][0]["rejected_events"] == 0
+    assert store.value["jobs"][0]["offset"] == 0
+    assert not [c for c in activity_log.call_args_list if "rejected" in c.args[2]]
 
 
 @pytest.mark.asyncio
-async def test_thumbnails_follow_the_events_stored_beside_a_rejected_one(config, api, store):
-    job = pending_job(config, name="job")
-    job.include_thumbnails = True
-    monitor = await seed(config, api, store, jobs=[job])
-    monitor.deliver_thumbnails = AsyncMock()
-    api.search_features.return_value = page([feature("f1"), feature("f2")])
-    monitor.sender.send.side_effect = GundiRejectedEvents(
-        {0: "invalid"}, acknowledgements=[{"object_id": "e2"}]
-    )
+async def test_lone_rejected_event_does_not_hold_its_page(config, api, store):
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature("f1")])
+    monitor.sender.send.side_effect = GundiRejectedEvents({0: "invalid"})
     result = await monitor.collect()
     monitor.sender.send.assert_awaited_once()
-    assert result["events_sent"] == 1
-    assert {item["event_id"] for item in store.value["thumbnails"]} == {"e2"}
-    assert len(store.value["thumbnails"]) == 2
+    assert (result["events_sent"], result["events_rejected"]) == (0, 1)
+    assert store.value["outbox"] is None
+    assert store.value["jobs"][0]["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_rejection_on_the_page_that_finishes_the_job_is_still_reported(
+    config, api, store
+):
+    """The opening flush can complete the job, leaving no active job to describe."""
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature("f1")])  # a short, final page
+    monitor.sender.send.side_effect = httpx.ReadTimeout("lost acknowledgement")
+    with pytest.raises(httpx.ReadTimeout):
+        await monitor.collect()
+    later = make_monitor(config, api, store)
+    later.sender.send.side_effect = GundiRejectedEvents({0: "invalid"})
+    result = await later.collect()
+    assert result["job"] is None
+    assert result["events_rejected"] == 1
+    assert store.value["jobs"][0]["status"] == "complete"
+
+
+@pytest.mark.asyncio
+async def test_every_set_aside_event_is_named_across_log_entries(
+    config, api, store, activity_log, monkeypatch
+):
+    monkeypatch.setattr(monitor_module, "REJECTIONS_PER_LOG_ENTRY", 2)
+    monkeypatch.setattr(monitor_module, "FEATURE_PAGE_SIZE", 4)
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature(f"f{n}") for n in range(4)])
+    monitor.sender.send.side_effect = [
+        GundiRejectedEvents({0: "invalid", 1: "invalid", 2: "invalid"}),
+        [{"object_id": "e4"}],
+    ]
+    await monitor.collect()
+    sent = monitor.sender.send.call_args_list[0].args[0]
+    entries = [c.kwargs["data"] for c in activity_log.call_args_list if "rejected" in c.args[2]]
+    assert [entry["listed_from"] for entry in entries] == [1, 3]
+    named = [item["external_event_id"] for entry in entries for item in entry["rejected"]]
+    assert named == [e["event_details"]["external_event_id"] for e in sent[:3]]
+
+
+@pytest.mark.asyncio
+async def test_failed_rejection_log_does_not_fail_the_run(
+    config, api, store, activity_log, caplog
+):
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature("f1"), feature("f2")])
+    monitor.sender.send.side_effect = [
+        GundiRejectedEvents({0: "invalid"}),
+        [{"object_id": "e2"}],
+    ]
+    activity_log.side_effect = RuntimeError("publish failed")
+    with caplog.at_level("ERROR", logger=monitor_module.__name__):
+        result = await monitor.collect()
+    assert (result["events_sent"], result["events_rejected"]) == (1, 1)
+    assert store.value["outbox"] is None
+    refused = monitor.sender.send.call_args_list[0].args[0][0]
+    assert refused["event_details"]["external_event_id"] in caplog.text
 
 
 @pytest.mark.asyncio
