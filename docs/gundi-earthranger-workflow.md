@@ -39,12 +39,12 @@ These are logical responsibilities, not a verified deployment inventory. Gundi i
 
 ## One monitoring cycle
 
-1. Save one Gundi integration for one area/model. Configure the OlmoEarth base URL and token, project, model, area geometry, selected `post_change` labels and cadence.
+1. Save one Gundi integration for one area, monitored with one model at a time. Configure the OlmoEarth base URL and token, project, model, area geometry, selected `post_change` labels and cadence.
 2. Gundi triggers Submit LCC Predictions every four hours when enabled. The runner checks whether an extra prediction date or the selected weekly or monthly slot is due. Scheduled submission defaults off.
 3. Search for the slot's unique prediction name; adopt a single match, otherwise call `POST /api/v1/predictions` once. Record the job (name, prediction ID, reference time, selected classes) only once a prediction ID is in hand, so a lost response is recovered by name on the next run and any failure leaves the slot due. Use a model already configured for vectorization; there is no request-level vectorization flag.
 4. Collect LCC Events polls `GET /api/v1/predictions/{id}`. Once complete, read the nested `result.id`.
 5. Search `POST /api/v1/prediction-results/{result_id}/features/search` with AOI and class filters. Read date properties from the returned polygons and apply any fixed `changes_since` cutoff locally.
-6. For each page, build an event for every monitored detection and key it by change (`site_id` and change type). A change not alerted before becomes a new event; a change an earlier prediction alerted becomes an update to that event; further polygons of a change already handled in this prediction send nothing. Save the alert records together with the page's outbox. Post the new events to Gundi and keep each one's Gundi ID from the acknowledgement, then PATCH each update; once all are accepted, advance the page checkpoint. If the post fails, the same batch is sent again on the next run (at-least-once delivery).
+6. For each page, build an event for every monitored detection and key it by change (`site_id` and change type). A change not alerted before becomes a new event; a change an earlier prediction alerted becomes an update to that event; further polygons of a change already handled in this prediction send nothing. Save the alert records together with the page's outbox. Post the new events to Gundi and keep each one's Gundi ID from the acknowledgement, then PATCH each update; once all are accepted, advance the page checkpoint. If the post fails, the same batch is sent again on the next run (at-least-once delivery). If Gundi names no more than half of the new events as ones it will not accept, the rest is sent once more; when Gundi accepts it, the named events are set aside with a warning in the activity log, and their changes are no longer counted as alerted. In every other case the whole batch stays in the outbox.
    Each event carries the detection polygon as a GeoJSON Feature in `geometry` and no point `location`, so the EarthRanger event type must use polygon geometry.
 7. Gundi routes events to EarthRanger. An ingestion receipt does not prove final destination delivery; verify that separately.
 
@@ -79,7 +79,7 @@ flowchart LR
     Outbox -->|after Gundi accepts all: offset advances| Jobs
 ```
 
-The outbox holds one page at a time. Delivery is at least once: a failed or unacknowledged post leaves the page in the outbox, and the next run sends the same batch again before reading anything new. A rare duplicate keeps its `external_event_id`, so it can be recognized in EarthRanger.
+The outbox holds one page at a time. Delivery is at least once: a failed or unacknowledged post leaves the page in the outbox, and the next run sends the same batch again before reading anything new. A rare duplicate keeps its `external_event_id`, so it can be recognized in EarthRanger. The one exception to resending is an event Gundi explicitly rejects while accepting the others on its page, when no more than half of the page is rejected and the job has set aside no more than 20 events in all: it is removed from the page, recorded on the job and reported in the activity log, so it cannot hold the page back.
 
 A page with nothing to send skips straight to the commit. Search is limited to the 10,000-feature window; reaching it marks the job `needs_export` without blocking later runs. A raster-only result, a changed result ID, a malformed detection, a prediction deleted in OlmoEarth, or one still unfinished 3 days after submission fails that job, and the next scheduled submission proceeds. Every stopped job (failed, cancelled, timed out or `needs_export`) also logs a warning in the portal's activity log. Redis needs durable storage/backups for live use: losing the ledger means every change is sent as a new event again.
 
@@ -142,10 +142,11 @@ already be public, and the token needs BUILD permission and access to the viewer
 and prediction. A transient publication failure (a connection error, a timeout,
 lock contention, 429 or 5xx) stops collection before new events are sent;
 retrying collection re-reads the config and does not duplicate associations.
-After 10 such failures, or on any other error (a private or missing viewer, a
-token without permission, an unexpected response), the connector logs a warning
-and sends the prediction's events without `prediction_viewer_url`. The viewer is
-optional; the detections are not.
+If there have been at least 10 such failures over at least 40 hours, or on any
+other error (a private or missing viewer, a token without permission, an
+unexpected response), the connector logs a warning and sends the prediction's
+events without `prediction_viewer_url`. The viewer is optional; the detections
+are not.
 Runner updates to the same viewer are serialized through Redis. Studio's current
 API has no compare-and-swap protection, so manual edits or other clients must not
 update that viewer concurrently with collection.

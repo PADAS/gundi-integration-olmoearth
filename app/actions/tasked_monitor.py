@@ -5,6 +5,7 @@ It reads detections from the features search of each prediction's vector result.
 
 import asyncio
 import calendar
+import logging
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
@@ -20,7 +21,7 @@ from app.olmoearth.client import (
     StringFilter,
     is_transient,
 )
-from app.olmoearth.delivery import GundiEventSender
+from app.olmoearth.delivery import GundiDeliveryError, GundiEventSender, GundiRejectedEvents
 from app.olmoearth.detection import (
     CHANGE_DATE_PROPERTY,
     Detection,
@@ -36,7 +37,7 @@ from app.services.errors import (
     IntegrationConfigurationError,
     IntegrationError,
 )
-from app.services.retry_policies import is_transient_gundi_error
+from app.services.retry_policies import is_retryable_failure, is_transient_gundi_error
 from app.services.state import IntegrationStateManager
 
 from .configurations import Cadence, PullEventsConfig
@@ -60,14 +61,26 @@ IMAGERY_LAG_DAYS = 14
 # A prediction still unfinished this long after submission (stalled, or in a status
 # the monitor does not know) fails its job, so the monitor moves on to the next slot.
 MAX_PREDICTION_WAIT = timedelta(days=3)
-# Collection runs that may fail transiently to publish to the viewer before
-# events go out without the viewer link.
+# Publishing to the viewer may keep failing transiently until both limits are
+# passed; then events go out without the viewer link. Neither is enough alone.
+# PubSub redelivers a failed run within seconds to minutes, so a count would be
+# spent inside one short outage. Time since the first failure says nothing about
+# how often publishing was tried: runs that fail earlier, or a paused
+# integration, let it pass with one attempt made.
+VIEWER_PUBLISH_WAIT = timedelta(hours=40)
 VIEWER_PUBLISH_ATTEMPTS = 10
 # Runs in which one event's update may fail transiently before it is dropped; a
 # permanent failure drops it at once. The event stays as an earlier run left it.
 UPDATE_ATTEMPTS = 3
+# A job sets aside at most this many events Gundi rejected. Past it the rejections
+# are no longer a few odd events, so the page is held instead.
+MAX_SET_ASIDE_PER_JOB = 20
+# How many set-aside events one activity-log entry names; more go in further entries.
+REJECTIONS_PER_LOG_ENTRY = 20
 # The action id that collection logs under in the portal.
 COLLECT_ACTION = "pull_events"
+
+logger = logging.getLogger(__name__)
 
 
 def schedule_slot(config: PullEventsConfig, index: int) -> date:
@@ -141,7 +154,8 @@ def event_context(
         integration_id=integration_id,
         now=now,
         event_type=config.event_type,
-        model_id=str(config.model_id),
+        # The model the prediction ran with, which may not be today's.
+        model_id=job.model_id or str(config.model_id),
         run_id=job.prediction_id,
         result_id=job.result_id,
         reference_time=job.reference_time,
@@ -168,6 +182,8 @@ class Monitor:
         self.state: MonitorState
         # Events this run updated, for the run summary.
         self.updated = 0
+        # Events this run set aside because Gundi rejected them.
+        self.rejected = 0
 
     async def load(self):
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
@@ -182,10 +198,15 @@ class Monitor:
         )
         if changed:
             raise IntegrationConfigurationError(
-                f"Monitor settings changed ({', '.join(changed)}). Environment, project "
-                "or model changes need a new monitor integration to preserve existing "
-                "jobs and event identity."
+                f"Monitor settings changed ({', '.join(changed)}). Environment or project "
+                "changes need a new monitor integration to preserve existing jobs and "
+                "event identity."
             )
+        model = str(self.config.model_id)
+        previous = self.state.model_id or self.state.identity.get("model_id") or model
+        for job in self.state.jobs:
+            # Jobs saved before the model could change ran with the model of then.
+            job.model_id = job.model_id or previous
         schedule = monitor_schedule(self.config)
         if raw and self.state.schedule is None:
             # State saved before the area and schedule could change pinned them in
@@ -198,11 +219,51 @@ class Monitor:
         self.state.identity = identity
         if self.state.schedule != schedule:
             self._restart_schedule(schedule)
+        self.state.model_id = model
+        if previous != model:
+            # Later predictions use the new model. Jobs already submitted keep theirs,
+            # and the site records, the schedule and anything waiting to be sent stay.
+            # A change back before the first one was noted is noted from the start.
+            earlier = (self.state.model_change or {}).get("previous", previous)
+            self.state.model_change = (
+                {"previous": earlier, "model": model} if earlier != model else None
+            )
+            await self.save()
+        if self.state.model_change:
+            await self._announce_model_change()
+
+    async def _announce_model_change(self):
+        """Note the model change in the activity log, once. The change is saved with
+        the state first and cleared only after the entry is written, so a run that
+        stops in between notes it on the next run instead of never."""
+        change = self.state.model_change
+        try:
+            # Filed under Collect LCC Events, like the monitor's other warnings,
+            # whichever action noticed the change.
+            await log_action_activity(
+                self.integration_id,
+                COLLECT_ACTION,
+                f"The LCC model changed from {change['previous']} to {change['model']}. "
+                "Predictions already submitted finish with the earlier model; later "
+                "ones use the new one.",
+                level=LogLevel.WARNING,
+                data={"previous_model_id": change["previous"], "model_id": change["model"]},
+            )
+        except Exception:
+            # The switch itself is saved; a failed entry must not fail the run. It
+            # is tried again on the next run.
+            logger.exception(
+                "Could not log the model change from %s to %s",
+                change["previous"], change["model"],
+            )
+            return
+        self.state.model_change = None
+        await self.save()
 
     def _restart_schedule(self, schedule: dict):
         """Count a new or changed schedule from its first date after both yesterday and
         the last submission, so it never back-fills or sends twice in a day. Kept in
-        memory; the next submission saves it."""
+        memory; the next save (a submission, as a rule) stores it."""
         after = self.now.date() - timedelta(days=1)
         if self.state.jobs:
             after = max(after, self.state.jobs[-1].submitted_at.date())
@@ -245,8 +306,12 @@ class Monitor:
             slot - timedelta(days=IMAGERY_LAG_DAYS), time(), timezone.utc
         ).isoformat()
         name = self._prediction_name(label)
-        prediction = await self._find_prediction(name, project_id, model_id)
+        prediction = await self._find_prediction(name, project_id)
         recovered = prediction is not None
+        if recovered:
+            # Sent in an earlier run whose answer was lost, perhaps with the model
+            # of then; the job keeps the model the prediction really has.
+            model_id = str(getattr(prediction, "model_id", None) or model_id)
         if not recovered:
             prediction = await self.api.create_prediction(
                 {
@@ -276,6 +341,7 @@ class Monitor:
                 submitted_at=self.now,
                 prediction_id=prediction.id,
                 reference_time=reference,
+                model_id=model_id,
                 selected_types=self.config.selected_types,
                 include_thumbnails=self.config.include_thumbnails,
                 area_of_interest=area,
@@ -287,15 +353,14 @@ class Monitor:
             self.state.next_slot += 1
         await self.save()
         key = "recovered_prediction_id" if recovered else "submitted_prediction_id"
-        return {key: prediction.id, "reference_date": reference}
+        return {key: prediction.id, "reference_date": reference, "model_id": model_id}
 
-    async def _find_prediction(
-        self, name: str, project_id: str, model_id: str
-    ) -> Optional[Prediction]:
+    async def _find_prediction(self, name: str, project_id: str) -> Optional[Prediction]:
+        """The prediction with this name, whatever model it was sent with: the name
+        is unique per monitor and slot, and the model may have changed since."""
         response = await self.api.search_predictions(
             PredictionSearchRequest(
                 project_id=KeywordFilter(eq=project_id),
-                model_id=KeywordFilter(eq=model_id),
                 name=StringFilter(eq=name),
                 limit=2,
             )
@@ -336,21 +401,140 @@ class Monitor:
                 level=LogLevel.WARNING,
             )
 
+    async def _log_set_aside(self, job: Job, refused: list[dict]) -> None:
+        """Name every event that was set aside, in as many entries as it takes."""
+        try:
+            for start in range(0, len(refused), REJECTIONS_PER_LOG_ENTRY):
+                listed = refused[start:start + REJECTIONS_PER_LOG_ENTRY]
+                await log_action_activity(
+                    self.integration_id,
+                    COLLECT_ACTION,
+                    f"Gundi rejected {len(refused)} event(s) of prediction "
+                    f"{job.prediction_id}; they were not delivered. This entry lists "
+                    f"{start + 1} to {start + len(listed)} of {len(refused)}.",
+                    level=LogLevel.WARNING,
+                    data={
+                        "job": job.name,
+                        "prediction_id": job.prediction_id,
+                        "rejected": listed,
+                    },
+                )
+        except Exception:
+            # The events are already out of the page; a failed log entry must not
+            # fail the run, and this is then the only record of them.
+            logger.exception(
+                "Could not log the events Gundi rejected for prediction %s: %s",
+                job.prediction_id, refused,
+            )
+
+    async def _send_without_rejected(
+        self, box: Outbox, job: Job, rejected: dict[int, str]
+    ) -> tuple[list[dict], list[dict]]:
+        """Send the page again without the events Gundi refused.
+
+        Returns the acknowledgements and the refused events. An event Gundi refuses
+        is refused again on every run and takes its page with it, so it is dropped,
+        but only on evidence that the fault is the event's own: no more than half
+        of the page was refused, the job is within MAX_SET_ASIDE_PER_JOB, and Gundi
+        accepts the rest. Otherwise this raises,
+        box.events is untouched and the page stays whole in the outbox.
+        """
+        if len(rejected) * 2 > len(box.events):
+            # Most or all of a page refused points at the event type or the
+            # connector, and a lone event shows nothing either way.
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} of {len(box.events)} event(s) of a page "
+                f"of prediction {job.prediction_id}; the page stays in the outbox. "
+                f"First reason: {rejected[min(rejected)]}"
+            )
+        if len(job.set_aside) + len(rejected) > MAX_SET_ASIDE_PER_JOB:
+            # The half test sees one page; this one sees a fault spread thinly
+            # over many.
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} more event(s) of prediction "
+                f"{job.prediction_id}, which already has {len(job.set_aside)} set aside "
+                f"(limit {MAX_SET_ASIDE_PER_JOB}); the page stays in the outbox. "
+                f"First reason: {rejected[min(rejected)]}"
+            )
+        kept = [e for index, e in enumerate(box.events) if index not in rejected]
+        try:
+            # One more POST at most.
+            acknowledgements = await self.sender.send(kept)
+        except GundiRejectedEvents as again:
+            raise GundiDeliveryError(
+                f"Gundi rejected {len(rejected)} event(s) of a page of prediction "
+                f"{job.prediction_id}, then {len(again.rejected)} more when the rest was "
+                "sent again; the page stays in the outbox. First reasons: "
+                f"{rejected[min(rejected)]}; {again.rejected[min(again.rejected)]}"
+            ) from again
+        except Exception as exc:
+            if is_retryable_failure(exc):
+                # The runner redelivers this run within seconds; a warning on
+                # every attempt would only repeat itself.
+                raise
+            # The failure itself says nothing about the events the first answer
+            # blamed, and they are what keeps the page from going through.
+            try:
+                await log_action_activity(
+                    self.integration_id,
+                    COLLECT_ACTION,
+                    f"Gundi rejected {len(rejected)} event(s) of a page of prediction "
+                    f"{job.prediction_id}, and sending the rest again failed; the page "
+                    f"stays in the outbox. First reason: {rejected[min(rejected)]}",
+                    level=LogLevel.WARNING,
+                    data={"job": job.name, "prediction_id": job.prediction_id},
+                )
+            except Exception:
+                logger.exception(
+                    "Could not log the rejection that precedes a failed resend for "
+                    "prediction %s: %s", job.prediction_id, rejected,
+                )
+            raise
+        refused = [
+            {
+                "external_event_id": box.events[index]["event_details"].get("external_event_id"),
+                "reason": reason,
+            }
+            for index, reason in sorted(rejected.items())
+        ]
+        self._take_out_of_alerts([box.events[index] for index in rejected])
+        box.events = kept
+        return acknowledgements, refused
+
+    def _take_out_of_alerts(self, dropped: list[dict]) -> None:
+        """Forget the changes that only dropped events alerted.
+
+        Every event in a page is a new one, whose alert record the page created and
+        saved as if the event would be delivered. Without an event behind it, the
+        record would make later runs treat the change as alerted and never send it.
+        """
+        for event in dropped:
+            self.state.alerts.pop(event_alert_key(event), None)
+
     async def flush_outbox(self) -> list[dict]:
         """Deliver and commit the pending page, if any; return the events it created.
 
         Delivery is at least once: if the POST fails, or its response is lost, the
         page stays in the outbox and is sent again on the next run. Each event keeps
-        its external_event_id, so a rare duplicate is recognizable. Updates go out
-        one at a time after the new events.
+        its external_event_id, so a rare duplicate is recognizable. The one thing
+        ever taken out of a page is events Gundi names as rejected, no more than
+        half of the page, once it has accepted the others (see
+        _send_without_rejected). Updates go out one at a time after the new events.
         """
         box = self.state.outbox
         if box is None:
             return []
         job = next(j for j in self.state.jobs if j.name == box.job_name)
-        created = box.events
-        if created:
-            acknowledgements = await self.sender.send(created)
+        created: list[dict] = []
+        refused: list[dict] = []
+        if box.events:
+            try:
+                acknowledgements = await self.sender.send(box.events)
+            except GundiRejectedEvents as exc:
+                acknowledgements, refused = await self._send_without_rejected(
+                    box, job, exc.rejected
+                )
+            created = box.events
             # Keep each new event's Gundi ID, so later runs can update it. An event
             # without an alert key (saved by an older version) is not tracked: a
             # crash here would resend a batch Gundi already accepted.
@@ -361,9 +545,16 @@ class Monitor:
             if job.include_thumbnails:
                 await self._queue_thumbnails(created, acknowledgements)
             box.events = []
-            if box.updates:
-                # So a failed update never resends the new events.
+            # Recorded on the job in the same save as the delivery, never before it,
+            # so the events stay named even if the log entry is never written.
+            job.set_aside += refused
+            self.rejected += len(refused)
+            if box.updates or refused:
+                # Before the updates, so a failed update never resends the new events
+                # or sets the same events aside twice.
                 await self.save()
+            if refused:
+                await self._log_set_aside(job, refused)
         # A PATCH repeated after a crash resends the same details, so updates are
         # saved only when one fails and once all are done.
         for update in list(box.updates):
@@ -415,14 +606,22 @@ class Monitor:
 
         Events link to the viewer only once it holds the prediction. Transient
         failures stop collection so the next run retries. A permanent failure, or
-        VIEWER_PUBLISH_ATTEMPTS transient ones, drops the job's viewer link rather
-        than its events: the viewer is optional, the detections are not.
+        at least VIEWER_PUBLISH_ATTEMPTS transient ones over VIEWER_PUBLISH_WAIT,
+        drops the job's viewer link rather than its events: the viewer is optional,
+        the detections are not.
         """
         try:
             await self._add_to_viewer_locked(job, result_id)
         except IntegrationError as exc:
             job.viewer_publish_failures += 1
-            if is_transient(exc) and job.viewer_publish_failures < VIEWER_PUBLISH_ATTEMPTS:
+            if job.viewer_publish_failed_at is None:
+                job.viewer_publish_failed_at = self.now
+            waited = self.now - job.viewer_publish_failed_at
+            keep_trying = (
+                waited < VIEWER_PUBLISH_WAIT
+                or job.viewer_publish_failures < VIEWER_PUBLISH_ATTEMPTS
+            )
+            if is_transient(exc) and keep_trying:
                 await self.save()
                 raise
             await log_action_activity(
@@ -545,8 +744,9 @@ class Monitor:
             # Never skip a detection silently: stop the job at this page.
             await self._stop_job(job, JobStatus.FAILED, f"At offset {job.offset}: {exc}")
             raise
-        # The alerts are saved with the outbox, which is resent until delivered and
-        # never dropped, so they cannot run ahead of what is sent.
+        # The alerts are saved with the outbox, which is resent until delivered, so
+        # they cannot run ahead of what is sent. An event set aside because Gundi
+        # rejected it is taken back out of them (_take_out_of_alerts).
         self.state.alerts = alerts
         self.state.outbox = Outbox(
             job_name=job.name,
@@ -600,7 +800,9 @@ class Monitor:
             await self.save()
 
     async def collect(self) -> dict:
+        self.rejected = self.updated = 0
         await self.load()
+        pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
         pages = 0
         # submit() never starts a prediction while another is active, so there is
@@ -611,17 +813,23 @@ class Monitor:
                 sent += await self._collect_page(job)
                 pages += 1
         await self.deliver_thumbnails()
+        # A job the opening flush finished is no longer active, but this run worked on it.
+        worked_on = job or next((j for j in self.state.jobs if j.name == pending), None)
         return {
             "events_sent": len(sent),
             "events_updated": self.updated,
+            # This run only, like events_sent; the job keeps its own total.
+            "events_rejected": self.rejected,
             "thumbnails_pending": len(self.state.thumbnails),
             "pages_read": pages,
             "known_changes": len(self.state.alerts),
             # Only the job this run worked on, so log entries stay short as history grows.
-            "job": job and {
-                "prediction_id": job.prediction_id,
-                "status": job.status.value,
-                "offset": job.offset,
-                "error": job.error,
+            "job": worked_on and {
+                "prediction_id": worked_on.prediction_id,
+                "model_id": worked_on.model_id,
+                "status": worked_on.status.value,
+                "offset": worked_on.offset,
+                "events_rejected_total": len(worked_on.set_aside),
+                "error": worked_on.error,
             },
         }

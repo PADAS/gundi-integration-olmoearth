@@ -37,17 +37,38 @@ class Job(BaseModel):
     submitted_at: datetime
     prediction_id: str
     reference_time: str
+    # The model the prediction was submitted with. None only until load() fills it
+    # on jobs saved before the model could change.
+    model_id: Optional[str] = None
     selected_types: list[str]
     # None only until load() fills it on jobs saved before the area could change.
     area_of_interest: Optional[dict] = None
     changes_since: Optional[date] = None
     viewer_config_id: Optional[str] = None
     viewer_publish_failures: int = 0
+    # When publishing to the viewer first failed; with the failure count it decides
+    # when to give up on the viewer link.
+    viewer_publish_failed_at: Optional[datetime] = None
     include_thumbnails: bool = False
     result_id: Optional[str] = None
     status: JobStatus = JobStatus.PENDING
     offset: int = 0
+    # Events Gundi refused and the monitor set aside, as external_event_id and
+    # reason; they were not delivered. Kept here so they stay known if the
+    # activity-log entry naming them is lost.
+    set_aside: list[dict] = Field(default_factory=list)
     error: Optional[str] = None
+
+    @root_validator
+    def _date_failures_saved_without_a_time(cls, values):
+        """Jobs saved before the failure time was recorded count from submission.
+
+        Otherwise a job that had nearly used the old run-count budget would wait a
+        whole new window. Submission is the earliest the first failure can have been.
+        """
+        if values.get("viewer_publish_failures") and values.get("viewer_publish_failed_at") is None:
+            values["viewer_publish_failed_at"] = values.get("submitted_at")
+        return values
 
 
 class MonitorState(BaseModel):
@@ -55,6 +76,12 @@ class MonitorState(BaseModel):
     # The schedule settings next_slot counts in; None on state saved before the
     # schedule could change.
     schedule: Optional[dict] = None
+    # The model new predictions are submitted with; None on state saved before
+    # the model could change, when it was part of the identity.
+    model_id: Optional[str] = None
+    # A model change not yet noted in the activity log, as its earlier and new
+    # model; cleared once the entry is written.
+    model_change: Optional[dict] = None
     next_slot: int = 0
     jobs: list[Job] = Field(default_factory=list)
     # Alerted changes by alert_key (site and change type).
@@ -80,7 +107,9 @@ class MonitorState(BaseModel):
         return values
 
 
-IDENTITY_FIELDS = {"project_id", "model_id"}
+# The model is not among them: each job keeps the model it was submitted with,
+# so a new model applies to later predictions and nothing else changes.
+IDENTITY_FIELDS = {"project_id"}
 # Changing these restarts the schedule instead of needing a new monitor.
 SCHEDULE_FIELDS = {"schedule_start", "cadence"}
 

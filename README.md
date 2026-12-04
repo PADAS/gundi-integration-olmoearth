@@ -2,7 +2,7 @@
 
 Prototype of a scheduled LCC change monitor using the public APIs on OlmoEarth Studio
 `develop`. It does **not** depend on Studio PR #3226 or a cross-result feature endpoint.
-One saved Gundi integration is one area/model monitor; create another integration for another area.
+One saved Gundi integration is one monitor of an area with a model; create another integration for another area.
 
 See the [component and workflow overview](docs/gundi-earthranger-workflow.md) for diagrams,
 application roles, credentials, and planned reusable-area support.
@@ -87,9 +87,21 @@ runs once, so saving the form again does not resend it.
 - A new schedule, or a changed first prediction date or frequency, starts from its first
   date on or after today (the next one, if a prediction was already sent today); it does
   not back-fill earlier dates.
-- Environment/project/model changes require a new monitor integration, preserving old jobs
+- Environment/project changes require a new monitor integration, preserving old jobs
   instead of silently mixing identities; the refusal names the settings that changed. The
   event type can be edited freely.
+- The model can be changed. Predictions already submitted finish with the model they were
+  submitted with, and their events carry that model's ID; later predictions use the new
+  model. The schedule, the alerted changes and anything waiting to be sent are kept, so a
+  change the earlier model alerted on is updated, not alerted again. The change is noted once, as a warning
+  in the Collect LCC Events activity log.
+  - To run the new model before the next scheduled date, set **Extra prediction on** to a
+    date that has not been used for an extra prediction. It starts once the prediction in
+    flight, if any, has finished or stopped.
+  - The imagery lag and the change date precision are set in code for the model in use
+    (`IMAGERY_LAG_DAYS`, `CHANGE_DATE_PRECISION`). Check them against the new model.
+  - A release from before the model could change refuses state saved by this one, so a
+    rollback needs the saved model put back in the monitor state's identity.
 
 Every new event gets a deterministic `event_details.external_event_id`. Gundi's REST
 `source` identifies the monitor, **not** a per-event idempotency key. See the
@@ -119,7 +131,9 @@ the event keeps its earlier details. Each collection run reports `events_sent`,
 `site_id` is a stand-in until OlmoEarth assigns its own site or change-track IDs. A site
 that drifts or grows across a cell edge gets a second ID and is reported as new, and two
 unrelated changes in one cell share an ID.
-Antimeridian-spanning AOIs are rejected. Geometry is selected by intersection, not clipped
+In the portal the area of interest is shown on a map. It can be drawn there, or imported
+from GeoJSON by pasting it or uploading a file. The map takes one polygon without holes; a
+MultiPolygon is still accepted through the API. Antimeridian-spanning AOIs are rejected. Geometry is selected by intersection, not clipped
 to the AOI.
 
 ## Recovery and completeness
@@ -136,11 +150,11 @@ There is no prediction-creation or feature-time watermark: late-completing jobs 
 tracked. A run lock (the template's `set_if_absent`, expiring a few minutes after the
 runner's `MAX_ACTION_EXECUTION_TIME`) stops overlapping runs, such as a manual run or a
 PubSub redelivery, from overwriting each other's saves. Only one prediction is in flight at a time, so a collection run pages
-that one job. A changed environment or monitor setting is refused with the names of the
+that one job. A changed environment or project is refused with the names of the
 settings that differ.
 
 Each schedule slot has a unique prediction name. Before posting, submission searches for that
-name in the project/model and adopts a single match, so a POST whose response was lost is
+name in the project, whatever the model, and adopts a single match, so a POST whose response was lost is
 recovered on the next run rather than sent twice. The create POST is never retried, and the
 job is recorded only once a prediction ID is in hand; any failure leaves the slot due for the
 next run. Multiple predictions with the name stop submission until an operator deletes the
@@ -151,6 +165,32 @@ Gundi POST is attempted once per run, and if it fails or its response is lost th
 in the outbox and is sent again on the next collection, before any new page is read. A rare
 duplicate event carries the same `event_details.external_event_id` as the original, so it can
 be recognized. Once Gundi acknowledges every event, the page offset advances.
+
+When Gundi answers but does not accept every event, the run fails with a delivery error
+that the runner does not hand back to PubSub for redelivery: a redelivery would re-post the
+whole page within seconds, accepted events included. The page waits for the next scheduled
+collection instead. Failures to reach Gundi at all are still redelivered.
+
+When Gundi refuses a batch and its answer says which events it will not take, the monitor
+sends the page once more without them. If Gundi accepts the rest, the refused events are set
+aside for good: a rejected event is rejected again every time, so resending it would hold
+back its whole page. Set-aside events are not delivered. The run result counts them
+(`events_rejected` for the run, `events_rejected_total` for the job) and warnings in the
+activity log list every one's `external_event_id` with Gundi's reason. The same list is kept
+on the job in the saved state (`set_aside`), so it survives a lost log entry. What a set-aside
+event recorded is undone, so a change that only it reported is not counted as alerted and
+its next detection still goes out as a new event.
+
+Nothing is set aside, and the page stays whole in the outbox, when the evidence does not
+point at the events themselves:
+
+- Gundi refused more than half of the page, or the only event on it. That looks like a
+  wrong event type or a connector fault, so the run fails and the events wait for a fix.
+- Gundi does not accept the rest of the page on the second attempt.
+- The job has already set aside 20 events (`MAX_SET_ASIDE_PER_JOB`) or this page would take
+  it past that. A fault spread thinly over many pages is not a few odd events.
+- The refusal names no event, or is not about an event's own fields (anything other than
+  per-event field errors in a validation answer).
 
 The page budget pauses with a saved offset. Reaching Elasticsearch's 10,000-feature window
 marks the job `needs_export`; it is never reported complete, but later scheduled runs
@@ -169,6 +209,40 @@ sieve/simplification settings for the pilot.
 
 Large-result export and downstream event updates are follow-up work.
 
+## EarthRanger event type
+
+Detections are sent with the event type set in **EarthRanger event type** on the Collect LCC
+Events form (default `olmoearth_detection`). There are two ways to set it up:
+
+- **Use an existing event type.** Once the integration is connected to an EarthRanger
+  destination, the field lists that site's event types (the EarthRanger integration's
+  `list_event_types` reference action, run at the destination). A value can still be typed.
+  The event type must take polygon geometry.
+- **Create the default one.** Run **Create EarthRanger Event Type** after choosing an event
+  category from the destination's list. It adds the "OlmoEarth Detection" event type
+  (`olmoearth_detection`, polygon geometry, with the form the events fill, kept in
+  `app/actions/default_event_type.json`) to every connected EarthRanger site that lacks it.
+  A site that already has an event type with that value is left as it is; the result says
+  so, and warns if that type does not take polygons or is inactive. The category must already exist.
+
+The EarthRanger integration does the creating. This connector asks Gundi to run that
+integration's `create_event_type` action at each connected EarthRanger site
+(`POST /v2/integrations/{id}/actions/create_event_type/execute/`), passing the default
+definition and the chosen category. The action runs with the destination's own saved
+credentials, which this connector never reads; they need permission to add event types.
+When the destination fails, Gundi reports only that it failed: the reason is in the
+EarthRanger integration's activity log. The EarthRanger integration type must include the
+action in the Gundi environment, or this connector says so and runs nothing.
+
+- **Several destinations.** Every destination is tried, all at the same time. If one fails,
+  the action fails and the error says how each destination went. Running it again is safe.
+- **Other organizations.** A destination owned by another organization than this
+  integration is skipped, and the result says so. Run Create Event Type from the
+  EarthRanger integration there. The same goes for a destination whose owner Gundi does
+  not give.
+- **No answer in time.** The connector waits two minutes for each destination. After that
+  the event type may or may not exist; run the action again to find out.
+
 ## Code layout
 
 Code every kind of monitor shares lives in `app/olmoearth/` and must not import from
@@ -185,7 +259,9 @@ change map will sit beside them, and the two may later become separate connector
 - `app/olmoearth/client.py`: OlmoEarth HTTP requests and API payload schemas.
 - `app/olmoearth/detection.py`: the `Detection` every source produces, and date parsing.
 - `app/olmoearth/change_events.py`: site IDs and the EarthRanger event payload.
-- `app/olmoearth/ledger.py`: site records, outbox and thumbnail records.
+- `app/olmoearth/ledger.py`: alerted changes, outbox and thumbnail records.
+- `app/actions/event_type.py`: has Gundi run the EarthRanger integration's Create Event Type
+  action at each EarthRanger destination.
 - `app/olmoearth/delivery.py`: one-shot Gundi delivery and acknowledgement check.
 - `app/olmoearth/imagery.py`: before/after satellite thumbnail selection.
 - `app/olmoearth/geometry.py`: polygon validation.
@@ -193,8 +269,9 @@ change map will sit beside them, and the two may later become separate connector
 Shared runner code in `app/services` comes from the upstream action-runner template and is
 unchanged; the connector only calls its existing helpers.
 
-Event preparation works on a copy of the site records. The monitor saves the updated records
-in the same write as the page's outbox, which is resent until delivered and never dropped,
+Event preparation works on a copy of the alerted changes. The monitor saves the updated records
+in the same write as the page's outbox, which is resent until delivered (events Gundi
+rejects are the one thing taken out of it),
 and advances the page offset only after delivery. This keeps polygon logic
 independent of network and storage while preserving the delivery/checkpoint boundary.
 
@@ -204,7 +281,7 @@ Run `pytest` for the full suite, or `pytest app/actions/tests/test_olmoearth.py 
 connector contracts. Tests use mocked HTTP and state; no paid predictions or Gundi events
 are created. They cover submission recovery by name, real nested result IDs, filtering,
 date validation, paging/resumption, interrupted delivery, acknowledgement checks, and
-site marking across predictions.
+creating or updating one event per change across predictions.
 
 The real-Redis monitor test runs only when `OLMOEARTH_TEST_REDIS_URL` points at a
 disposable Redis database, which it flushes; otherwise it skips. For example,
@@ -233,6 +310,8 @@ it afresh rather than copying old watermark state.
     - Webhook execution complete
     - Error occurred during webhook execution
 - Optionally, use  `log_action_activity()` or `log_webhook_activity()` to log custom messages which you can later see in the portal
+- The configuration attached to every activity-log event is redacted before publishing (`app/services/redaction.py`): values under secret-looking keys (`password`, `token`, `api_key`, `secret`, ...) and fields your config model declares as `SecretStr`, `Field(format="password")`, `UIOptions(widget="password")` or `Field(writeOnly=True)` are replaced with `**********`, matched by field name or alias and at any depth of nested models. Declare secrets that way and they never reach the portal's activity log in clear, whatever their name. `writeOnly=True` is the declaration that leaves the portal form unchanged: use it for a secret that is not a password input, such as a JSON document of device keys. The failed request and response attached to a failure event (`request_url`, `request_data`, `server_response_body`) are masked by the same key rules, so a rejected password-grant token POST does not carry the password into the log either; secret-looking query parameters quoted in the error text and traceback (an httpx `raise_for_status()` message names the full URL) are masked too.
+- For custom activity logs, pass the config model instance as `config_data=config`, or pass `config_data=config.dict(), config_model=type(config)`. A plain dict without a model is redacted by key names and secret value types only; it cannot retain field declarations lost during serialization.
 - Optionally, use  `@crontab_schedule()` or `register.py --schedule` to make an action to run on a custom schedule
 
 

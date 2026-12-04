@@ -14,6 +14,7 @@ from app.services.utils import FieldWithUIOptions, UIOptions
 from .core import (
     AuthActionConfiguration,
     ExecutableActionMixin,
+    GenericActionConfiguration,
     PullActionConfiguration,
     ReferenceActionConfiguration,
 )
@@ -46,11 +47,14 @@ class PostChange(str, Enum):
     SETTLEMENT = "settlement"
 
 
-def _reference(action: str, params: Optional[dict] = None) -> dict:
+def _reference(action: str, params: Optional[dict] = None, target: str = "self") -> dict:
     """A ``gundi:reference`` ui_schema annotation: the portal fills the field from a
     reference action's options. It deliberately sets no ``ui:widget``, so portals
-    without reference support keep showing a plain text field."""
-    return {"action": action, "target": "self", "params": params or {}, "allow_free_text": True}
+    without reference support keep showing a plain text field.
+
+    ``target`` says whose action it is: this integration's (``"self"``) or that of
+    the destinations it is connected to (``"destination"``)."""
+    return {"action": action, "target": target, "params": params or {}, "allow_free_text": True}
 
 
 class PullEventsConfig(PullActionConfiguration):
@@ -69,13 +73,15 @@ class PullEventsConfig(PullActionConfiguration):
         title="LCC model",
         description="The model's UUID, as in its Studio URL. Use a model configured to vectorize post_change and emit ISO date properties.",
     )
-    # The portal renders an "object" field as nested inputs with nowhere to paste,
-    # so the schema advertises a string and parse_area turns the text into a dict.
+    # The portal's polygon widget shows the area on a map, where it can be drawn or
+    # imported from GeoJSON (pasted, or uploaded as a file). It keeps the geometry as
+    # JSON text in a string field, so the schema advertises a string and parse_area
+    # turns the text into a dict. A portal without the widget shows a text field.
     area_of_interest: Dict[str, Any] = FieldWithUIOptions(
         ...,
-        title="Area (GeoJSON geometry)",
-        description='Paste a Polygon or MultiPolygon geometry, e.g. {"type": "Polygon", "coordinates": [...]}.',
-        ui_options=UIOptions(widget="textarea"),
+        title="Area of interest",
+        description="Draw the area on the map, or import a GeoJSON polygon by pasting it or uploading a file. The map takes one polygon without holes.",
+        ui_options=UIOptions(widget="polygon"),
     )
     cadence: Cadence = FieldWithUIOptions(
         Cadence.MONTHLY,
@@ -107,7 +113,12 @@ class PullEventsConfig(PullActionConfiguration):
         False, title="Attach before and after satellite thumbnails",
         description="Attach Sentinel-2 images within 90 days on each side of the change, with scene cloud cover at most 20%. Missing imagery does not prevent events. Applies to new predictions.",
     )
-    event_type: str = pydantic.Field("olmoearth_detection", min_length=1)
+    event_type: str = FieldWithUIOptions(
+        "olmoearth_detection",
+        min_length=1,
+        title="EarthRanger event type",
+        description="The event type detections arrive as. Pick one from the connected EarthRanger site, or run Create EarthRanger Event Type to add the default one there.",
+    )
 
     class Config:
         @staticmethod
@@ -161,6 +172,10 @@ class PullEventsConfig(PullActionConfiguration):
         ui.setdefault("model_id", {})["gundi:reference"] = _reference(
             "list_models", {"project_id": {"$data": "project_id"}}
         )
+        # The EarthRanger integration's own reference action, run at the destination.
+        ui.setdefault("event_type", {})["gundi:reference"] = _reference(
+            "list_event_types", target="destination"
+        )
         return ui
 
     @property
@@ -185,3 +200,22 @@ class ListModelsConfig(ReferenceActionConfiguration):
     """Options for the model field: finished fine-tuned models in one project."""
 
     project_id: UUID
+
+
+class CreateEventTypeConfig(GenericActionConfiguration, ExecutableActionMixin):
+    """Adds the default event type to the connected EarthRanger site."""
+
+    category: str = FieldWithUIOptions(
+        ...,
+        min_length=1,
+        title="Event category",
+        description="The EarthRanger event category to create the OlmoEarth Detection event type in. Nothing changes if the site already has that event type.",
+    )
+
+    @classmethod
+    def ui_schema(cls, *args, **kwargs) -> Dict[str, Any]:
+        ui = super().ui_schema(*args, **kwargs)
+        ui.setdefault("category", {})["gundi:reference"] = _reference(
+            "list_event_categories", target="destination"
+        )
+        return ui
