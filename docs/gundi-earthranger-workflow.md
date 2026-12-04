@@ -39,7 +39,7 @@ These are logical responsibilities, not a verified deployment inventory. Gundi i
 
 ## One monitoring cycle
 
-1. Save one Gundi integration for one area/model. Configure the OlmoEarth base URL and token, project, model, area geometry, selected `post_change` labels and cadence.
+1. Save one Gundi integration for one area, monitored with one model at a time. Configure the OlmoEarth base URL and token, project, model, area geometry, selected `post_change` labels and cadence.
 2. Gundi triggers Submit LCC Predictions every four hours when enabled. The runner checks whether an extra prediction date or the selected weekly/monthly/quarterly/annual slot is due. Scheduled submission defaults off.
 3. Search for the slot's unique prediction name; adopt a single match, otherwise call `POST /api/v1/predictions` once. Record the job (name, prediction ID, reference time, selected classes) only once a prediction ID is in hand, so a lost response is recovered by name on the next run and any failure leaves the slot due. Use a model already configured for vectorization; there is no request-level vectorization flag.
 4. Collect LCC Events polls `GET /api/v1/predictions/{id}`. Once complete, read the nested `result.id`.

@@ -133,10 +133,15 @@ class Monitor:
         )
         if changed:
             raise IntegrationConfigurationError(
-                f"Monitor settings changed ({', '.join(changed)}). Environment, project "
-                "or model changes need a new monitor integration to preserve existing "
-                "jobs and event identity."
+                f"Monitor settings changed ({', '.join(changed)}). Environment or project "
+                "changes need a new monitor integration to preserve existing jobs and "
+                "event identity."
             )
+        model = str(self.config.model_id)
+        previous = self.state.model_id or self.state.identity.get("model_id") or model
+        for job in self.state.jobs:
+            # Jobs saved before the model could change ran with the model of then.
+            job.model_id = job.model_id or previous
         schedule = monitor_schedule(self.config)
         if raw and self.state.schedule is None:
             # State saved before the area and schedule could change pinned them in
@@ -149,11 +154,51 @@ class Monitor:
         self.state.identity = identity
         if self.state.schedule != schedule:
             self._restart_schedule(schedule)
+        self.state.model_id = model
+        if previous != model:
+            # Later predictions use the new model. Jobs already submitted keep theirs,
+            # and the site records, the schedule and anything waiting to be sent stay.
+            # A change back before the first one was noted is noted from the start.
+            earlier = (self.state.model_change or {}).get("previous", previous)
+            self.state.model_change = (
+                {"previous": earlier, "model": model} if earlier != model else None
+            )
+            await self.save()
+        if self.state.model_change:
+            await self._announce_model_change()
+
+    async def _announce_model_change(self):
+        """Note the model change in the activity log, once. The change is saved with
+        the state first and cleared only after the entry is written, so a run that
+        stops in between notes it on the next run instead of never."""
+        change = self.state.model_change
+        try:
+            # Filed under Collect LCC Events, like the monitor's other warnings,
+            # whichever action noticed the change.
+            await log_action_activity(
+                self.integration_id,
+                COLLECT_ACTION,
+                f"The LCC model changed from {change['previous']} to {change['model']}. "
+                "Predictions already submitted finish with the earlier model; later "
+                "ones use the new one.",
+                level=LogLevel.WARNING,
+                data={"previous_model_id": change["previous"], "model_id": change["model"]},
+            )
+        except Exception:
+            # The switch itself is saved; a failed entry must not fail the run. It
+            # is tried again on the next run.
+            logger.exception(
+                "Could not log the model change from %s to %s",
+                change["previous"], change["model"],
+            )
+            return
+        self.state.model_change = None
+        await self.save()
 
     def _restart_schedule(self, schedule: dict):
         """Count a new or changed schedule from its first date after both yesterday and
         the last submission, so it never back-fills or sends twice in a day. Kept in
-        memory; the next submission saves it."""
+        memory; the next save (a submission, as a rule) stores it."""
         after = self.now.date() - timedelta(days=1)
         if self.state.jobs:
             after = max(after, self.state.jobs[-1].submitted_at.date())
@@ -196,8 +241,12 @@ class Monitor:
             slot - timedelta(days=IMAGERY_LAG_DAYS), time(), timezone.utc
         ).isoformat()
         name = self._prediction_name(label)
-        prediction = await self._find_prediction(name, project_id, model_id)
+        prediction = await self._find_prediction(name, project_id)
         recovered = prediction is not None
+        if recovered:
+            # Sent in an earlier run whose answer was lost, perhaps with the model
+            # of then; the job keeps the model the prediction really has.
+            model_id = str(getattr(prediction, "model_id", None) or model_id)
         if not recovered:
             prediction = await self.api.create_prediction(
                 {
@@ -227,6 +276,7 @@ class Monitor:
                 submitted_at=self.now,
                 prediction_id=prediction.id,
                 reference_time=reference,
+                model_id=model_id,
                 selected_types=self.config.selected_types,
                 include_thumbnails=self.config.include_thumbnails,
                 area_of_interest=area,
@@ -238,15 +288,14 @@ class Monitor:
             self.state.next_slot += 1
         await self.save()
         key = "recovered_prediction_id" if recovered else "submitted_prediction_id"
-        return {key: prediction.id, "reference_date": reference}
+        return {key: prediction.id, "reference_date": reference, "model_id": model_id}
 
-    async def _find_prediction(
-        self, name: str, project_id: str, model_id: str
-    ) -> Optional[Prediction]:
+    async def _find_prediction(self, name: str, project_id: str) -> Optional[Prediction]:
+        """The prediction with this name, whatever model it was sent with: the name
+        is unique per monitor and slot, and the model may have changed since."""
         response = await self.api.search_predictions(
             PredictionSearchRequest(
                 project_id=KeywordFilter(eq=project_id),
-                model_id=KeywordFilter(eq=model_id),
                 name=StringFilter(eq=name),
                 limit=2,
             )
@@ -708,6 +757,7 @@ class Monitor:
             # Only the job this run worked on, so log entries stay short as history grows.
             "job": worked_on and {
                 "prediction_id": worked_on.prediction_id,
+                "model_id": worked_on.model_id,
                 "status": worked_on.status.value,
                 "offset": worked_on.offset,
                 "events_rejected_total": len(worked_on.set_aside),
