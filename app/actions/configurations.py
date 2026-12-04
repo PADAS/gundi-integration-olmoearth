@@ -132,9 +132,9 @@ class PullEventsConfig(PullActionConfiguration):
     imagery_lag_days: int = FieldWithUIOptions(
         14,
         ge=0,
-        le=365,
+        le=730,
         title="Imagery lag (days)",
-        description="Each prediction's reference date is its prediction date minus this many days. Keep 14 for a model that only looks back from the reference date. A model that also needs imagery after the reference date needs a lag longer than that later period, or OlmoEarth refuses the prediction. Applies to new predictions.",
+        description="Each prediction's reference date is its prediction date minus this many days. Keep 14 for a model that only looks back from the reference date. A model that also needs imagery after the reference date needs a lag longer than that later period; Submit LCC Predictions says how long when it can tell. Applies to new predictions.",
     )
     select_all_types: bool = FieldWithUIOptions(True, title="Select all change types")
     post_change_types: List[PostChange] = FieldWithUIOptions(

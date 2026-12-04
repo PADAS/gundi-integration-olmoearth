@@ -66,9 +66,19 @@ The model reference time is the schedule slot minus the **Imagery lag (days)** s
 (14 by default). Start and end are both that reference time. The model's own configuration
 determines which imagery it needs around that time. A model that only looks back works
 with 14 days. A model that also needs imagery after the reference date needs a lag longer
-than that later period; with a shorter one OlmoEarth stops the prediction with "observation
-window extends to ..., which is in the future", shown as a warning in the Collect LCC
-Events activity log. The lag applies to predictions submitted after it is changed. Frequency does not set that
+than that later period. The lag applies to predictions submitted after it is changed.
+
+Before it sends a prediction, Submit LCC Predictions reads the model from OlmoEarth. When
+the model says how many months of imagery it needs after the reference date
+(`wizard_answers.lookahead_duration`, present on models built with Studio's fine-tuning
+wizard) and that period would end in the future, the action fails with the lag to set and
+submits nothing. The same prediction date is tried again on the next run. A model that does
+not say is not checked: with too short a lag OlmoEarth stops its prediction with
+"observation window extends to ..., which is in the future", shown as a warning in the
+Collect LCC Events activity log. That the period is counted in months was read off one
+refused prediction; OlmoEarth does not document the unit.
+
+Frequency does not set that
 lookbehind or imply event-date precision. Annual sampling is not a promise of exhaustive
 annual coverage. Missed slots catch up oldest first, with at most one job in flight.
 

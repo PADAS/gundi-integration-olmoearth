@@ -106,6 +106,7 @@ def api():
     api.verify_token.return_value = 0
     api.create_prediction.return_value = prediction("p1", status="pending")
     api.get_prediction.return_value = prediction("p1")
+    api.get_model.return_value = client.Model(id=MODEL)
     api.search_predictions.return_value = client.PredictionSearchResponse(records=[])
     api.search_features.return_value = page([])
     return api
@@ -261,10 +262,86 @@ async def test_reference_date_follows_the_configured_imagery_lag(config, api, st
     assert store.value["jobs"][0]["reference_time"] == body["start_time"]
 
 
-@pytest.mark.parametrize("days", [-1, 366, "soon"])
+@pytest.mark.parametrize("days", [-1, 731, "soon"])
 def test_imagery_lag_outside_its_range_is_refused(config, days):
     with pytest.raises(ValidationError):
         PullEventsConfig(**{**config.dict(), "imagery_lag_days": days})
+
+
+def lookahead_model(months):
+    return client.Model(id=MODEL, wizard_answers={"lookahead_duration": months})
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_looks_ahead_past_today_is_not_submitted(config, api, store):
+    # Slot 2026-10-23, lag 14: reference 2026-10-09, window to 2027-02-09.
+    api.get_model.return_value = lookahead_model(4)
+    with pytest.raises(IntegrationConfigurationError) as raised:
+        await make_monitor(config, api, store).submit()
+    message = str(raised.value)
+    assert "up to 2027-02-09" in message
+    assert "at least 123" in message
+    assert "Nothing was submitted" in message
+    api.get_model.assert_awaited_once_with(MODEL)
+    api.create_prediction.assert_not_called()
+    assert store.value == {}
+
+
+@pytest.mark.asyncio
+async def test_the_lag_the_refusal_names_is_enough(config, api, store):
+    api.get_model.return_value = lookahead_model(4)
+    config.imagery_lag_days = 122
+    with pytest.raises(IntegrationConfigurationError):
+        await make_monitor(config, api, store).submit()
+    config.imagery_lag_days = 123
+    result = await make_monitor(config, api, store).submit()
+    # 2026-06-22 plus four months is 2026-10-22, the day before the run.
+    assert result["reference_date"] == "2026-06-22T00:00:00+00:00"
+    assert store.value["next_slot"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [None, {}, {"lookahead_duration": None},
+                                     {"lookahead_duration": "4"}, {"lookahead_duration": True},
+                                     {"lookahead_duration": -2}, {"lookahead_duration": 0}])
+async def test_a_model_that_does_not_say_how_far_it_looks_ahead_is_submitted(
+    config, api, store, answers
+):
+    api.get_model.return_value = client.Model(id=MODEL, wizard_answers=answers)
+    assert (await make_monitor(config, api, store).submit())["submitted_prediction_id"] == "p1"
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_cannot_be_read_does_not_stop_the_submission(config, api, store):
+    api.get_model.side_effect = IntegrationConnectionError("timeout")
+    assert (await make_monitor(config, api, store).submit())["submitted_prediction_id"] == "p1"
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_prediction_is_not_checked_against_the_model(config, api, store):
+    api.get_model.return_value = lookahead_model(4)
+    api.search_predictions.return_value = client.PredictionSearchResponse(
+        records=[prediction("recovered")]
+    )
+    result = await make_monitor(config, api, store).submit()
+    assert result["recovered_prediction_id"] == "recovered"
+    api.get_model.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_get_model_reads_the_wizard_answers():
+    def handler(request):
+        assert request.url.path == f"/api/v1/models/{MODEL}"
+        return httpx.Response(200, json={"records": [
+            {"id": MODEL, "name": "m", "wizard_answers": {"lookahead_duration": 4},
+             "checkpoint_token": "x"}
+        ], "meta": None, "errors": None})
+
+    async with client.OlmoEarthClient(
+        "https://example.test", "token", transport=httpx.MockTransport(handler)
+    ) as api:
+        model = await api.get_model(MODEL)
+    assert model.wizard_answers == {"lookahead_duration": 4}
 
 
 def test_imagery_lag_defaults_to_two_weeks_and_follows_the_extra_date(config):
@@ -720,7 +797,9 @@ async def test_failed_submission_saves_nothing_and_posts_once(config, store, sta
     def route(request):
         if request.url.path.endswith("/search"):
             return httpx.Response(200, json={"records": [], "meta": {"total": 0}})
-        posts.append(request)
+        if request.method == "POST":
+            posts.append(request)
+        # The model read before the POST fails the same way and is passed over.
         return httpx.Response(status, json={"detail": "failure"})
 
     async with client.OlmoEarthClient(

@@ -76,9 +76,13 @@ def schedule_slot(config: PullEventsConfig, index: int) -> date:
     months = {Cadence.MONTHLY: 1, Cadence.QUARTERLY: 3, Cadence.ANNUAL: 12}[
         config.cadence
     ] * index
-    year, month = divmod(anchor.year * 12 + anchor.month - 1 + months, 12)
+    return add_months(anchor, months)
+
+
+def add_months(day: date, months: int) -> date:
+    year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
     month += 1
-    return date(year, month, min(anchor.day, calendar.monthrange(year, month)[1]))
+    return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
 
 
 def build_feature_query(
@@ -218,6 +222,46 @@ class Monitor:
         slot = schedule_slot(self.config, self.state.next_slot)
         return slot, slot.isoformat(), False
 
+    async def _lookahead_months(self, model_id: str) -> int:
+        """How many months of imagery after the reference date the model needs, as
+        far as OlmoEarth says. Only models built with Studio's wizard say; the unit
+        is not documented and was read off a refused prediction, whose window ended
+        that many calendar months after its reference date."""
+        try:
+            model = await self.api.get_model(model_id)
+        except IntegrationError as exc:
+            # The check is a courtesy: OlmoEarth still refuses what it cannot run.
+            logger.warning("Could not read model %s before submitting: %s", model_id, exc)
+            return 0
+        months = (model.wizard_answers or {}).get("lookahead_duration")
+        if isinstance(months, bool) or not isinstance(months, int) or months < 0:
+            return 0
+        return months
+
+    async def _require_past_imagery(self, slot: date, model_id: str):
+        """Stop before sending a prediction OlmoEarth would refuse because the
+        model's imagery window ends in the future. Nothing is saved, so the same
+        prediction date is tried again once the lag is long enough."""
+        months = await self._lookahead_months(model_id)
+        today = self.now.date()
+        lag = self.config.imagery_lag_days
+        window_end = add_months(slot - timedelta(days=lag), months)
+        # The window has to end before today: OlmoEarth compares it with the time
+        # of asking, and a model's last observation can run past midnight.
+        if window_end < today:
+            return
+        needed = lag
+        while add_months(slot - timedelta(days=needed), months) >= today:
+            needed += 1
+        raise IntegrationConfigurationError(
+            f"The LCC model needs imagery for {months} months after each prediction's "
+            f"reference date. With an imagery lag of {lag} days, the prediction for "
+            f"{slot.isoformat()} would need imagery up to {window_end.isoformat()}, "
+            "which is in the future, and OlmoEarth would refuse it. Set Imagery lag "
+            f"(days) to at least {needed}, or choose a model that only looks back. "
+            "Nothing was submitted."
+        )
+
     def _prediction_name(self, label: str) -> str:
         # Unique per monitor and slot, so a POST whose outcome was lost is found by
         # name on the next run instead of being sent twice.
@@ -250,6 +294,7 @@ class Monitor:
             # of then; the job keeps the model the prediction really has.
             model_id = str(getattr(prediction, "model_id", None) or model_id)
         if not recovered:
+            await self._require_past_imagery(slot, model_id)
             prediction = await self.api.create_prediction(
                 {
                     "name": name,
