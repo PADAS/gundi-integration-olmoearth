@@ -108,6 +108,9 @@ class MonitorState(BaseModel):
     # The model new predictions are submitted with; None on state saved before
     # the model could change, when it was part of the identity.
     model_id: Optional[str] = None
+    # A model change not yet noted in the activity log, as its earlier and new
+    # model; cleared once the entry is written.
+    model_change: Optional[dict] = None
     next_slot: int = 0
     jobs: list[Job] = Field(default_factory=list)
     sites: dict[str, SiteRecord] = Field(default_factory=dict)

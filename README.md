@@ -93,9 +93,15 @@ runs once, so saving the form again does not resend it.
 - The model can be changed. Predictions already submitted finish with the model they were
   submitted with, and their events carry that model's ID; later predictions use the new
   model. The schedule, the site records and anything waiting to be sent are kept, so a site
-  the earlier model alerted on counts as seen before. The change is noted once in the
-  activity log. To run the new model before the next scheduled date, set **Extra prediction
-  on**.
+  the earlier model alerted on counts as seen before. The change is noted once, as a warning
+  in the Collect LCC Events activity log.
+  - To run the new model before the next scheduled date, set **Extra prediction on** to a
+    date that has not been used for an extra prediction. It starts once the prediction in
+    flight, if any, has finished or stopped.
+  - The imagery lag and the change date precision are set in code for the model in use
+    (`IMAGERY_LAG_DAYS`, `CHANGE_DATE_PRECISION`). Check them against the new model.
+  - A release from before the model could change refuses state saved by this one, so a
+    rollback needs the saved model put back in the monitor state's identity.
 
 Every new event gets a deterministic `event_details.external_event_id`. Gundi's REST
 `source` identifies the monitor, **not** a per-event idempotency key. See the
@@ -139,11 +145,11 @@ There is no prediction-creation or feature-time watermark: late-completing jobs 
 tracked. A run lock (the template's `set_if_absent`, expiring a few minutes after the
 runner's `MAX_ACTION_EXECUTION_TIME`) stops overlapping runs, such as a manual run or a
 PubSub redelivery, from overwriting each other's saves. Only one prediction is in flight at a time, so a collection run pages
-that one job. A changed environment or monitor setting is refused with the names of the
+that one job. A changed environment or project is refused with the names of the
 settings that differ.
 
 Each schedule slot has a unique prediction name. Before posting, submission searches for that
-name in the project/model and adopts a single match, so a POST whose response was lost is
+name in the project, whatever the model, and adopts a single match, so a POST whose response was lost is
 recovered on the next run rather than sent twice. The create POST is never retried, and the
 job is recorded only once a prediction ID is in hand; any failure leaves the slot due for the
 next run. Multiple predictions with the name stop submission until an operator deletes the
