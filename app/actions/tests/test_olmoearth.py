@@ -308,10 +308,13 @@ async def test_the_lag_the_refusal_names_works_for_every_prediction_date(
 ):
     api.get_model.return_value = lookahead_model(months)
     config.imagery_lag_days = 31 * months + 1
-    for offset in range(0, 800, 3):
+    for offset in range(800):
         day = dt.date(2026, 10, 23) + dt.timedelta(days=offset)
         monitor = make_monitor(config, api, store, dt.datetime.combine(day, dt.time(), UTC))
         assert await monitor._require_past_imagery(day, MODEL) == "passed"
+        # A missed date sent later, as in catch-up, has a window further back still.
+        missed = day - dt.timedelta(days=offset % 40)
+        assert await monitor._require_past_imagery(missed, MODEL) == "passed"
 
 
 @pytest.mark.asyncio
@@ -332,16 +335,29 @@ async def test_a_whole_number_float_lookahead_is_read(config, api, store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("answers", [None, {}, {"lookahead_duration": None},
-                                     {"lookahead_duration": "4"}, {"lookahead_duration": True},
-                                     {"lookahead_duration": -2}, {"lookahead_duration": 0}])
-async def test_a_model_that_does_not_say_how_far_it_looks_ahead_is_submitted(
-    config, api, store, answers
+@pytest.mark.parametrize(
+    "answers, check",
+    [
+        (None, "not_stated"),
+        ({}, "not_stated"),
+        ({"lookahead_duration": None}, "not_stated"),
+        ({"lookahead_duration": 0}, "not_stated"),
+        ({"lookahead_duration": "4"}, "unreadable"),
+        ({"lookahead_duration": 4.5}, "unreadable"),
+        ({"lookahead_duration": True}, "unreadable"),
+        ({"lookahead_duration": False}, "unreadable"),
+        ({"lookahead_duration": -2}, "unreadable"),
+        ({"lookahead_duration": 121}, "unreadable"),
+        ({"lookahead_duration": 10**9}, "unreadable"),
+    ],
+)
+async def test_a_model_without_a_usable_lookahead_is_submitted_and_the_result_says_why(
+    config, api, store, answers, check
 ):
     api.get_model.return_value = client.Model(id=MODEL, wizard_answers=answers)
     result = await make_monitor(config, api, store).submit()
     assert result["submitted_prediction_id"] == "p1"
-    assert result["lookahead_check"] == "not_stated"
+    assert result["lookahead_check"] == check
 
 
 @pytest.mark.asyncio
@@ -365,16 +381,25 @@ async def test_a_recovered_prediction_is_not_checked_against_the_model(config, a
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reported, kept",
+    [
+        ("2026-06-01T00:00:00+00:00", "2026-06-01T00:00:00+00:00"),
+        ("2026-06-01T00:00:00Z", "2026-06-01T00:00:00+00:00"),
+        ("2026-06-01T02:00:00+02:00", "2026-06-01T00:00:00+00:00"),
+        ("1 June 2026", "1 June 2026"),
+    ],
+)
 async def test_a_recovered_prediction_keeps_the_reference_date_it_was_sent_with(
-    config, api, store
+    config, api, store, reported, kept
 ):
     sent = prediction("recovered")
-    sent.start_time = "2026-06-01T00:00:00+00:00"
+    sent.start_time = reported
     api.search_predictions.return_value = client.PredictionSearchResponse(records=[sent])
     config.imagery_lag_days = 30
     result = await make_monitor(config, api, store).submit()
-    assert result["reference_date"] == "2026-06-01T00:00:00+00:00"
-    assert store.value["jobs"][0]["reference_time"] == "2026-06-01T00:00:00+00:00"
+    assert result["reference_date"] == kept
+    assert store.value["jobs"][0]["reference_time"] == kept
 
 
 @pytest.mark.asyncio

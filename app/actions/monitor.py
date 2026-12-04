@@ -5,7 +5,7 @@ import calendar
 import logging
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional
+from typing import Optional, Union
 
 from app.services.activity_logger import LogLevel, log_action_activity
 from app.services.errors import (
@@ -65,6 +65,9 @@ MAX_SET_ASIDE_PER_JOB = 20
 REJECTIONS_PER_LOG_ENTRY = 20
 # The action id that collection logs under in the portal.
 COLLECT_ACTION = "pull_events"
+
+# A stated lookahead beyond this is taken for something other than months.
+MAX_LOOKAHEAD_MONTHS = 120
 
 logger = logging.getLogger(__name__)
 
@@ -222,24 +225,33 @@ class Monitor:
         slot = schedule_slot(self.config, self.state.next_slot)
         return slot, slot.isoformat(), False
 
-    async def _lookahead_months(self, model_id: str) -> Optional[int]:
+    async def _lookahead_months(self, model_id: str) -> Union[int, str]:
         """How many months of imagery after the reference date the model needs, as
-        far as OlmoEarth says: None when the model could not be read, 0 when it
-        does not say. Only models built with Studio's wizard say; the unit is not
-        documented and was read off a refused prediction, whose window ended that
-        many calendar months after its reference date."""
+        far as OlmoEarth says, or why that is not known: "skipped" when the model
+        could not be read, "not_stated" when it does not say, "unreadable" when what
+        it says is not a number of months this check can use. Only models built with
+        Studio's wizard say; the unit is not documented and was read off a refused
+        prediction, whose window ended that many calendar months after its
+        reference date."""
         try:
             # One try: the check is a courtesy, and must not hold up the POST with
             # retries. OlmoEarth still refuses what it cannot run.
             model = await self.api.get_model(model_id, attempts=1)
         except IntegrationError as exc:
             logger.warning("Could not read model %s before submitting: %s", model_id, exc)
-            return None
+            return "skipped"
         months = (model.wizard_answers or {}).get("lookahead_duration")
+        if months is None or months == 0 and not isinstance(months, bool):
+            return "not_stated"
         if isinstance(months, float) and months.is_integer():
             months = int(months)
-        if isinstance(months, bool) or not isinstance(months, int) or months <= 0:
-            return 0
+        if (
+            isinstance(months, bool)
+            or not isinstance(months, int)
+            or not 0 < months <= MAX_LOOKAHEAD_MONTHS
+        ):
+            logger.warning("Model %s states a lookahead this check cannot use", model_id)
+            return "unreadable"
         return months
 
     async def _require_past_imagery(self, slot: date, model_id: str) -> str:
@@ -248,10 +260,8 @@ class Monitor:
         prediction date is tried again once the lag is long enough. Returns how the
         check went, for the action's result."""
         months = await self._lookahead_months(model_id)
-        if months is None:
-            return "skipped"
-        if not months:
-            return "not_stated"
+        if isinstance(months, str):
+            return months
         today = self.now.date()
         lag = self.config.imagery_lag_days
         window_end = add_months(slot - timedelta(days=lag), months)
@@ -313,7 +323,16 @@ class Monitor:
             model_id = str(getattr(prediction, "model_id", None) or model_id)
             sent_for = getattr(prediction, "start_time", None)
             if isinstance(sent_for, str) and sent_for:
-                reference = sent_for
+                try:
+                    # In the form the computed ones have, whatever OlmoEarth's is.
+                    reference = (
+                        datetime.fromisoformat(sent_for.replace("Z", "+00:00"))
+                        .astimezone(timezone.utc)
+                        .isoformat()
+                    )
+                except ValueError:
+                    # Still the date it was sent with, in OlmoEarth's own form.
+                    reference = sent_for
         if not recovered:
             lookahead_check = await self._require_past_imagery(slot, model_id)
             prediction = await self.api.create_prediction(
