@@ -145,15 +145,15 @@ retrying collection re-reads the config and does not duplicate associations.
 If there have been at least 10 such failures over at least 40 hours, or on any
 other error (a private or missing viewer, a token without permission, an
 unexpected response), the connector logs a warning and sends the prediction's
-events without `prediction_viewer_url`. The viewer is optional; the detections
+events without a viewer link. The viewer is optional; the detections
 are not.
 Runner updates to the same viewer are serialized through Redis. Studio's current
 API has no compare-and-swap protection, so manual edits or other clients must not
 update that viewer concurrently with collection.
 
 Events retain `prediction_id`, `prediction_result_id`,
-`oe_prediction_result_id`, and `oe_prediction_result_file_id`, and add
-`prediction_viewer_url`. The URL points to
+`oe_prediction_result_id`, and `oe_prediction_result_file_id`, and add the
+viewer link as both `olmoearth_link` and `prediction_viewer_url`. The URL points to
 `https://olmoearth.allenai.org/viewer/{viewer_config_id}?color_by=post_change&prediction_ids={prediction_id}`
 with a map hash centered on the event polygon. The Studio prediction ID is supplied
 using the canonical `prediction_ids` parameter supported by the published viewer
@@ -165,11 +165,11 @@ imagery defaults on for signed-in users and remains off for signed-out visitors;
 the connector leaves that parameter unset. It does not select an individual feature. This link
 host is production, so configure this option only against production Studio.
 
-The destination event-type form is managed outside this repository. Map
-`event_details.prediction_viewer_url` through Gundi to a URL/link field labeled
-“View OlmoEarth prediction” in that form. If the form supports separate link text
-and URL, show `prediction_id` as the text and use `prediction_viewer_url` as the
-href. Do not replace the raw result/file IDs with URLs: they identify different
+The default event type (Create EarthRanger Event Type) shows the link in its
+**OlmoEarth Link** field, `olmoearth_link`. An event type set up by hand before that
+can map `event_details.prediction_viewer_url`, which carries the same URL, to a
+URL/link field instead. An update from a prediction without a viewer clears both
+(`olmoearth_link` to `""`, the form field's default). Do not replace the raw result/file IDs with URLs: they identify different
 objects and remain useful for debugging. Verify the destination's actual link
 widget and mapping before deploying. This change does not modify the live form,
 viewer, or already-delivered events.

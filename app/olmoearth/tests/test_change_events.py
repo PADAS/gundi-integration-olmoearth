@@ -62,6 +62,13 @@ def test_event_payload_from_a_detection():
     assert details["area_sq_km"] == 0.01
     assert details["oe_end_time"] == "2026-09-24T00:00:00+00:00"
     assert details["prediction_viewer_url"].startswith("https://v.test/viewer/1#13.95/")
+    # The default form's OlmoEarth Link field shows the same link.
+    assert details["olmoearth_link"] == details["prediction_viewer_url"]
+
+
+def test_event_without_a_viewer_has_no_link():
+    details = build_event(detection(), context())["event_details"]
+    assert "olmoearth_link" not in details and "prediction_viewer_url" not in details
 
 
 def test_update_refreshes_details_but_keeps_the_first_detection():
@@ -80,6 +87,7 @@ def test_update_refreshes_details_but_keeps_the_first_detection():
     assert details["change_outcome"] == "mining"
     # A run without a viewer clears the earlier run's link.
     assert details["prediction_viewer_url"] is None
+    assert details["olmoearth_link"] == ""
 
 
 def test_one_event_per_change_and_run():

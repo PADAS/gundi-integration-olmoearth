@@ -118,7 +118,8 @@ change again; each one replaces what the event says rather than adding an event:
 | A change an earlier prediction reported | An update to that event's `event_details` (Gundi PATCH by the event's Gundi ID) | unchanged |
 | More polygons of a change already handled in this prediction | Nothing | |
 
-An update refreshes the change window, form fields, prediction IDs, viewer link and
+An update refreshes the change window, form fields, prediction IDs, viewer link
+(`olmoearth_link`, the form's OlmoEarth Link field, and `prediction_viewer_url`) and
 `last_seen_at`. It sends the whole details dict, with `external_event_id` and
 `first_discovered_at` from the first detection, so it is correct whether the destination
 merges or replaces details. Gundi updates event details only, so the polygon, title and

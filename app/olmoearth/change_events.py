@@ -35,6 +35,8 @@ CHANGE_DATE_PRECISION = "month"
 # event_details keys that the EarthRanger "OlmoEarth Detection" form displays, and
 # the detection property each is filled from. The form's start and end times are the
 # change window (ts_start/ts_end), not OlmoEarth's imagery window (oe_start_time).
+# The EarthRanger form's "OlmoEarth Link" field, filled with the viewer link.
+VIEWER_LINK_FIELD = "olmoearth_link"
 FORM_START_TIME = "oe_start_time"
 FORM_END_TIME = "oe_end_time"
 FORM_FIELDS = {
@@ -75,7 +77,7 @@ def form_fields(detection: Detection) -> dict:
     """The EarthRanger form's fields for one detection; absent properties are left out."""
     raw = detection.properties
     fields = {key: raw[name] for key, name in FORM_FIELDS.items() if name in raw}
-    fields[FORM_START_TIME] = _utc_midnight(detection.changed_on)
+    fields[FORM_START_TIME] =_utc_midnight(detection.changed_on)
     if CHANGE_END_PROPERTY in raw:
         fields[FORM_END_TIME] = _utc_midnight(parse_change_date(raw[CHANGE_END_PROPERTY]))
     return fields
@@ -142,9 +144,10 @@ def build_event(detection: Detection, context: EventContext) -> dict:
         }
     )
     if context.viewer_url:
-        props["prediction_viewer_url"] = (
-            f"{context.viewer_url}#13.95/{point.y:.6f}/{point.x:.6f}"
-        )
+        link = f"{context.viewer_url}#13.95/{point.y:.6f}/{point.x:.6f}"
+        # The default event type's form shows olmoearth_link; forms set up before it
+        # map prediction_viewer_url.
+        props[VIEWER_LINK_FIELD] = props["prediction_viewer_url"] = link
     return {
         "title": f"OlmoEarth: {detection.change_type.replace('_', ' ')}",
         "event_type": context.event_type,
@@ -177,6 +180,8 @@ def event_update(event: dict, alert: AlertRecord) -> dict:
     details["first_discovered_at"] = alert.first_sent_at.isoformat()
     details["external_event_id"] = alert.external_event_id
     # Clear an earlier run's link rather than leave it pointing at its prediction.
+    # The form's link field is a string, so it is cleared to its default, "".
+    details.setdefault(VIEWER_LINK_FIELD, "")
     details.setdefault("prediction_viewer_url", None)
     return {"event_details": details}
 
