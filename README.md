@@ -62,9 +62,13 @@ Submission calls `POST /api/v1/predictions`, saves its ID, and collection polls
 The area and selected post-change labels filter features. Opening EarthRanger does not
 trigger inference: it displays events delivered through Gundi.
 
-The model reference time is the schedule slot minus 14 days (`IMAGERY_LAG_DAYS` in
-`monitor.py`; verify for the chosen model). Start and end are both that reference time. The model's
-own configuration determines its imagery lookbehind. Frequency does not set that
+The model reference time is the schedule slot minus the **Imagery lag (days)** setting
+(14 by default). Start and end are both that reference time. The model's own configuration
+determines which imagery it needs around that time. A model that only looks back works
+with 14 days. A model that also needs imagery after the reference date needs a lag longer
+than that later period; with a shorter one OlmoEarth stops the prediction with "observation
+window extends to ..., which is in the future", shown as a warning in the Collect LCC
+Events activity log. The lag applies to predictions submitted after it is changed. Frequency does not set that
 lookbehind or imply event-date precision. Annual sampling is not a promise of exhaustive
 annual coverage. Missed slots catch up oldest first, with at most one job in flight.
 
@@ -113,8 +117,8 @@ In between:
   - To run the new model before the next scheduled date, set **Extra prediction on** to a
     date that has not been used for an extra prediction. It starts once the prediction in
     flight, if any, has finished or stopped.
-  - The imagery lag and the change date precision are set in code for the model in use
-    (`IMAGERY_LAG_DAYS`, `CHANGE_DATE_PRECISION`). Check them against the new model.
+  - Check **Imagery lag (days)** against the new model. The change date precision is set
+    in code (`CHANGE_DATE_PRECISION`).
   - A release from before the model could change refuses state saved by this one, so a
     rollback needs the saved model put back in the monitor state's identity.
 

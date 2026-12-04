@@ -129,6 +129,13 @@ class PullEventsConfig(PullActionConfiguration):
         title="Extra prediction on (UTC)",
         description="One prediction on this date, on top of the schedule. Set it to today to send one now. Each date runs once.",
     )
+    imagery_lag_days: int = FieldWithUIOptions(
+        14,
+        ge=0,
+        le=365,
+        title="Imagery lag (days)",
+        description="Each prediction's reference date is its prediction date minus this many days. Keep 14 for a model that only looks back from the reference date. A model that also needs imagery after the reference date needs a lag longer than that later period, or OlmoEarth refuses the prediction. Applies to new predictions.",
+    )
     select_all_types: bool = FieldWithUIOptions(True, title="Select all change types")
     post_change_types: List[PostChange] = FieldWithUIOptions(
         default_factory=list,
@@ -187,6 +194,7 @@ class PullEventsConfig(PullActionConfiguration):
             "cadence",
             "schedule_start",
             "extra_prediction_on",
+            "imagery_lag_days",
             "select_all_types",
             "post_change_types",
             "changes_since",

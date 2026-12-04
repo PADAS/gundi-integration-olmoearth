@@ -47,9 +47,6 @@ from .monitor_state import (
 RESULT_WINDOW = 10000
 FEATURE_PAGE_SIZE = 100
 PAGES_PER_POLL = 5
-# Each prediction's reference date precedes its schedule slot by this much, so the
-# imagery for the slot exists; verify against the chosen model.
-IMAGERY_LAG_DAYS = 14
 # A prediction still unfinished this long after submission (stalled, or in a status
 # the monitor does not know) fails its job, so the monitor moves on to the next slot.
 MAX_PREDICTION_WAIT = timedelta(days=3)
@@ -239,8 +236,11 @@ class Monitor:
             return {"status": "not_due", "next_prediction_date": slot.isoformat()}
         area = self.config.area_of_interest
         project_id, model_id = str(self.config.project_id), str(self.config.model_id)
+        # The reference date precedes the slot by the configured lag, so the imagery
+        # the model needs exists: what it looks back on and, for a model that also
+        # looks ahead of its reference date, what follows it.
         reference = datetime.combine(
-            slot - timedelta(days=IMAGERY_LAG_DAYS), time(), timezone.utc
+            slot - timedelta(days=self.config.imagery_lag_days), time(), timezone.utc
         ).isoformat()
         name = self._prediction_name(label)
         prediction = await self._find_prediction(name, project_id)

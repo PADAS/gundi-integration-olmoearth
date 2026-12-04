@@ -250,6 +250,30 @@ async def test_due_submission_is_saved_with_reference_date_and_no_vectorize_flag
 
 
 @pytest.mark.asyncio
+async def test_reference_date_follows_the_configured_imagery_lag(config, api, store):
+    config.imagery_lag_days = 125
+    result = await make_monitor(config, api, store).submit()
+    body = api.create_prediction.call_args.args[0]
+    feature_times = body["geojson"]["features"][0]["properties"]
+    assert body["start_time"] == body["end_time"] == "2026-06-20T00:00:00+00:00"
+    assert feature_times["start_time"] == feature_times["end_time"] == body["start_time"]
+    assert result["reference_date"] == body["start_time"]
+    assert store.value["jobs"][0]["reference_time"] == body["start_time"]
+
+
+@pytest.mark.parametrize("days", [-1, 366, "soon"])
+def test_imagery_lag_outside_its_range_is_refused(config, days):
+    with pytest.raises(ValidationError):
+        PullEventsConfig(**{**config.dict(), "imagery_lag_days": days})
+
+
+def test_imagery_lag_defaults_to_two_weeks_and_follows_the_extra_date(config):
+    assert config.imagery_lag_days == 14
+    order = PullEventsConfig.ui_schema()["ui:order"]
+    assert order.index("imagery_lag_days") == order.index("extra_prediction_on") + 1
+
+
+@pytest.mark.asyncio
 async def test_future_slot_does_not_submit(config, api, store):
     config.schedule_start = dt.date(2027, 1, 1)
     assert (await make_monitor(config, api, store).submit())["status"] == "not_due"
