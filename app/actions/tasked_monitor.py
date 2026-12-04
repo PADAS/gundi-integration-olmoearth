@@ -36,6 +36,7 @@ from app.services.errors import (
     IntegrationBadResponseError,
     IntegrationConfigurationError,
     IntegrationError,
+    source_status_code,
 )
 from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
@@ -67,7 +68,8 @@ MAX_PREDICTION_WAIT = timedelta(days=3)
 VIEWER_PUBLISH_WAIT = timedelta(hours=40)
 VIEWER_PUBLISH_ATTEMPTS = 10
 # Runs in which one event's update may fail transiently before it is dropped; a
-# permanent failure drops it at once. The event stays as an earlier run left it.
+# permanent failure drops it at once. The event stays as an earlier run left it. A
+# 404 means the event was deleted: its change is no longer updated.
 UPDATE_ATTEMPTS = 3
 # A job sets aside at most this many events Gundi rejected. Past it the rejections
 # are no longer a few odd events, so the page is held instead.
@@ -228,7 +230,7 @@ class Monitor:
         self.state.model_id = model
         if previous != model:
             # Later predictions use the new model. Jobs already submitted keep theirs,
-            # and the site records, the schedule and anything waiting to be sent stay.
+            # and the alerted changes, the schedule and anything waiting to be sent stay.
             # A change back before the first one was noted is noted from the start.
             earlier = (self.state.model_change or {}).get("previous", previous)
             self.state.model_change = (
@@ -734,6 +736,9 @@ class Monitor:
             await self.sender.update(update.event_id, update.changes)
         except Exception as exc:
             update.attempts += 1
+            if source_status_code(exc) == 404:
+                await self._forget_deleted_event(update.event_id)
+                return
             if is_retryable_failure(exc) and update.attempts < UPDATE_ATTEMPTS:
                 await self.save()
                 # Not left for the runner to redeliver within seconds, which would
@@ -742,15 +747,36 @@ class Monitor:
                     f"Could not update event {update.event_id} ({exc}); the next "
                     "collection tries again."
                 ) from exc
-            await log_action_activity(
-                self.integration_id,
-                COLLECT_ACTION,
+            await self._warn(
                 f"Could not update event {update.event_id} after {update.attempts} "
-                f"attempts ({exc}); it keeps its earlier details.",
-                level=LogLevel.WARNING,
+                f"attempts ({exc}); it keeps its earlier details."
             )
             return
         self.updated += 1
+
+    async def _forget_deleted_event(self, event_id: str) -> None:
+        """Stop updating an event that no longer exists downstream.
+
+        Its change stays alerted and is not sent again: someone deleted the event,
+        and sending it again would undo that.
+        """
+        for alert in self.state.alerts.values():
+            if alert.gundi_event_id == event_id:
+                alert.gundi_event_id = None
+        await self._warn(
+            f"Event {event_id} no longer exists, so its change is no longer updated "
+            "or sent again."
+        )
+
+    async def _warn(self, message: str) -> None:
+        """A warning in the activity log that cannot fail the run: the update it
+        reports is already settled, and a failed write would block the page."""
+        try:
+            await log_action_activity(
+                self.integration_id, COLLECT_ACTION, message, level=LogLevel.WARNING
+            )
+        except Exception:
+            logger.exception("Could not log: %s", message)
 
     async def _stop_job(self, job: Job, status: JobStatus, error: str):
         job.status = status

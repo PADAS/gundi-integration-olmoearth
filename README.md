@@ -159,11 +159,14 @@ An update refreshes the change window, form fields, prediction IDs, viewer link
 merges or replaces details. Gundi updates event details only, so the polygon, title and
 event date stay as first sent. Updates are silent: they do not reopen an event a ranger
 resolved. When one prediction splits a change into several polygons in one cell, the event
-shows the first polygon only. An update that fails for a reason that may pass (no connection, a 5xx, Gundi
+shows the first polygon only. If Gundi rejects that polygon's new event, the change's other
+polygons on the page are not sent in its place; the change goes out when a later page or
+prediction finds it again. An update that fails for a reason that may pass (no connection, a 5xx, Gundi
 not giving out the API key) is tried again on the next scheduled collection, not within
 seconds, so one short outage does not use up its attempts. After three failed runs, or
 at once for any other failure, it is dropped with a portal warning, and the event keeps
-its earlier details. Each collection run reports `events_sent`,
+its earlier details. An event deleted downstream (Gundi answers 404) is no longer updated
+or sent again, so a deletion stays a deletion. Each collection run reports `events_sent`,
 `events_updated` and `known_changes`.
 
 `site_id` is a stand-in until OlmoEarth assigns its own site or change-track IDs. A site

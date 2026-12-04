@@ -113,8 +113,30 @@ def test_invalid_geometry_is_rejected():
         build_event(detection(geometry=line), context())
 
 
+def imported_modules(path: Path):
+    """Every module a file imports, with relative imports resolved."""
+    package = "app.olmoearth"
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = package.rsplit(".", node.level - 1)[0] if node.level else ""
+            module = ".".join(part for part in (base, node.module) if part)
+            yield module
+            # ``from .. import actions`` names the module among the imports.
+            yield from (f"{module}.{alias.name}" for alias in node.names)
+
+
+def test_import_guard_resolves_every_form(tmp_path):
+    source = tmp_path / "x.py"
+    source.write_text("import app.actions.a\nfrom ..actions import b\nfrom .. import actions\n")
+    found = list(imported_modules(source))
+    assert {"app.actions.a", "app.actions", "app.actions.b"} <= set(found)
+
+
 def test_shared_code_does_not_import_monitor_code():
     for path in Path(__file__).parents[1].glob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                assert not node.module.startswith("app.actions"), path.name
+        for module in imported_modules(path):
+            assert not (
+                module == "app.actions" or module.startswith("app.actions.")
+            ), path.name

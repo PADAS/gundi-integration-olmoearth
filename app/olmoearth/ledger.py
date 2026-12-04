@@ -75,7 +75,9 @@ def route(
         )
         return CREATE
     # This run already created or updated the event (one run may split a site into
-    # several polygons), or the event's ID is unknown.
+    # several polygons), or the event's ID is unknown. If Gundi rejects the event a
+    # run created, the run's skipped polygons of the change are not sent instead;
+    # a later page or prediction that finds the change again sends it.
     if record.last_run_id == run_id or record.gundi_event_id is None:
         return None
     record.last_run_id = run_id

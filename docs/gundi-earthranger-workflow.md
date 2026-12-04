@@ -113,7 +113,7 @@ Do not put real secrets in notes or committed examples. An EarthRanger admin log
 | `olmoearth/client.py` | OlmoEarth HTTP calls and API schemas |
 | `olmoearth/detection.py` | The source-independent `Detection` and change dates |
 | `olmoearth/change_events.py` | Site IDs and event payloads |
-| `olmoearth/ledger.py` | Site records, outbox and thumbnail records |
+| `olmoearth/ledger.py` | Alerted changes (by site and change type), outbox and thumbnail records |
 | `olmoearth/delivery.py` | One-shot Gundi posting and acknowledgement check |
 | Shared `routers/actions.py` | Runner HTTP action endpoints |
 | Shared services | Gundi authentication/configuration, Redis and ingestion |

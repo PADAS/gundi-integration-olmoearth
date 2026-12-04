@@ -704,6 +704,62 @@ async def test_failed_update_is_retried_then_dropped(
     assert "keeps its earlier details" in activity_log.call_args.args[2]
 
 
+async def updating_monitor(config, api, store, update):
+    """A monitor whose first prediction created one event and whose second
+    prediction is about to update it."""
+    monitor = await seed(config, api, store)
+    monitor.sender.update = update
+    api.search_features.return_value = page([feature()])
+    monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
+    await monitor.collect()
+    monitor.state.jobs.append(
+        pending_job(config, "p2", name="second", reference_time="2026-10-08T00:00:00Z")
+    )
+    await monitor.save()
+    api.get_prediction.return_value = prediction("p2", result_id="r2")
+    return monitor
+
+
+@pytest.mark.asyncio
+async def test_event_deleted_downstream_is_no_longer_updated_or_resent(
+    config, api, store, activity_log
+):
+    update = AsyncMock(side_effect=GundiAPIError(404, '{"detail": "Not found."}'))
+    monitor = await updating_monitor(config, api, store, update)
+    result = await monitor.collect()
+    assert result["events_updated"] == 0
+    assert store.value["outbox"] is None
+    (alert,) = store.value["alerts"].values()
+    assert alert["gundi_event_id"] is None
+    assert "no longer exists" in activity_log.call_args.args[2]
+    # A third prediction neither patches the deleted event nor sends a new one.
+    monitor.sender.send.reset_mock()
+    monitor.state.jobs.append(
+        pending_job(config, "p3", name="third", reference_time="2026-10-15T00:00:00Z")
+    )
+    await monitor.save()
+    api.get_prediction.return_value = prediction("p3", result_id="r3")
+    result = await monitor.collect()
+    assert result["job"]["prediction_id"] == "p3" and result["job"]["status"] == "complete"
+    update.assert_awaited_once()
+    monitor.sender.send.assert_not_awaited()
+    assert result["events_sent"] == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_warning_about_a_dropped_update_does_not_fail_the_run(
+    config, api, store, activity_log, caplog
+):
+    update = AsyncMock(side_effect=GundiAPIError(400, '{"title": ["invalid"]}'))
+    monitor = await updating_monitor(config, api, store, update)
+    activity_log.side_effect = RuntimeError("publish failed")
+    with caplog.at_level("ERROR", logger=monitor_module.__name__):
+        await monitor.collect()
+    assert store.value["outbox"] is None
+    assert store.value["jobs"][1]["status"] == "complete"
+    assert "keeps its earlier details" in caplog.text
+
+
 @pytest.mark.asyncio
 async def test_new_events_are_not_resent_when_an_update_fails(config, api, store):
     config = PullEventsConfig.parse_obj(
