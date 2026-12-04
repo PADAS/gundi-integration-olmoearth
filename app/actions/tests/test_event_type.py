@@ -8,7 +8,12 @@ import httpx
 import pytest
 
 from app.actions import event_type, handlers
-from app.actions.change_events import FORM_END_TIME, FORM_FIELDS, FORM_START_TIME
+from app.olmoearth.change_events import (
+    FORM_END_TIME,
+    FORM_FIELDS,
+    FORM_START_TIME,
+    VIEWER_LINK_FIELD,
+)
 from app.actions.configurations import CreateEventTypeConfig, PullEventsConfig
 from app.actions.core import ExecutableActionMixin, GenericActionConfiguration
 from app.services.errors import IntegrationConfigurationError, classify_error
@@ -117,7 +122,7 @@ def test_default_event_type_is_the_one_the_monitor_sends_and_shows_its_fields():
     assert settings["geometry_type"] == "Polygon"
     form = json.loads(settings["form_schema"])  # text, as the EarthRanger action declares it
     fields = set(form["json"]["properties"])
-    assert {*FORM_FIELDS, FORM_START_TIME, FORM_END_TIME} <= fields
+    assert {*FORM_FIELDS, FORM_START_TIME, FORM_END_TIME, VIEWER_LINK_FIELD} <= fields
     assert {"site_id", "first_discovered_at", "change_date_precision"} <= fields
     # Every field has a place in the form's layout.
     assert fields == set(form["ui"]["fields"])
