@@ -280,6 +280,9 @@ async def test_destination_of_another_organization_is_skipped(gundi):
     assert [(d["destination"], d["status"]) for d in result["destinations"]] == [
         ("Reserve", "created"), ("Partner", "skipped"), ("Unowned", "skipped"),
     ]
+    partner, unowned = result["destinations"][1:]
+    assert "another organization" in partner["reason"]
+    assert "did not say which organization" in unowned["reason"]
     assert [url for url, _ in gundi.executed] == [f"{API}/id-Reserve/actions/create_event_type/execute/"]
 
 
@@ -309,3 +312,96 @@ async def test_unclear_answer_is_not_reported_as_created(gundi, answer):
     gundi.answers["id-Reserve"] = httpx.Response(200, json=answer)
     with pytest.raises(event_type.EventTypeSetupError, match="no clear answer"):
         await event_type.create_default_event_type("integration-1", "monitoring")
+
+
+@pytest.mark.asyncio
+async def test_integration_whose_owner_gundi_leaves_out_is_not_called_another_organization(gundi):
+    async def connection(integration_id):
+        return SimpleNamespace(
+            provider=SimpleNamespace(owner=None),
+            destinations=[summary for summary, _ in gundi.destinations],
+        )
+
+    gundi.get_connection_details.side_effect = connection
+    with pytest.raises(event_type.EventTypeSetupError, match="did not say which organization") as raised:
+        await event_type.create_default_event_type("integration-1", "monitoring")
+    assert "another organization" not in raised.value.message
+    assert gundi.executed == []
+
+
+@pytest.mark.asyncio
+async def test_destinations_without_an_owner_are_not_called_another_organization(gundi):
+    gundi.destinations = [destination("Unowned", owner=None)]
+    with pytest.raises(event_type.EventTypeSetupError, match="did not say which organization"):
+        await event_type.create_default_event_type("integration-1", "monitoring")
+    assert gundi.executed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure, said", [(GundiAPIError(403, "no"), "HTTP 403"), (httpx.ReadTimeout("slow"), "ReadTimeout")],
+)
+async def test_destination_gundi_cannot_describe_is_named_and_nothing_runs(gundi, failure, said):
+    gundi.destinations = [destination("Reserve"), destination("Park")]
+    described = gundi.get_integration_details.side_effect
+
+    async def details(integration_id):
+        if integration_id == "id-Park":
+            raise failure
+        return await described(integration_id)
+
+    gundi.get_integration_details.side_effect = details
+    with pytest.raises(event_type.EventTypeSetupError, match=f"Park.*{said}.*Nothing ran"):
+        await event_type.create_default_event_type("integration-1", "monitoring")
+    assert gundi.executed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer, said",
+    [
+        (httpx.Response(200, text="<html>Sign in</html>"), "no clear answer"),
+        (RuntimeError("token refresh failed"), "RuntimeError.*may or may not"),
+    ],
+)
+async def test_unexpected_failure_at_one_destination_still_reports_the_others(gundi, answer, said):
+    gundi.destinations = [destination("Reserve"), destination("Park"), destination("Coast")]
+    gundi.answers["id-Park"] = answer
+    with pytest.raises(event_type.EventTypeSetupError, match=f"Park: failed.*{said}") as raised:
+        await event_type.create_default_event_type("integration-1", "monitoring")
+    message = raised.value.message
+    assert "Reserve: created." in message and "Coast: created." in message
+    assert "token refresh failed" not in message
+    assert len(gundi.executed) == 3
+
+
+@pytest.mark.asyncio
+async def test_destinations_are_asked_at_the_same_time(gundi):
+    """Waiting for each in turn could outlast the time the runner gives an action."""
+    import asyncio
+
+    gundi.destinations = [destination(name) for name in ("Reserve", "Park", "Coast")]
+    waiting, all_started = [], asyncio.Event()
+    answer = gundi._post.side_effect
+
+    async def post(url, data=None):
+        waiting.append(url)
+        if len(waiting) == 3:
+            all_started.set()
+        await asyncio.wait_for(all_started.wait(), timeout=1)
+        return await answer(url, data)
+
+    gundi._post.side_effect = post
+    result = await event_type.create_default_event_type("integration-1", "monitoring")
+    assert [d["destination"] for d in result["destinations"]] == ["Reserve", "Park", "Coast"]
+
+
+@pytest.mark.asyncio
+async def test_combined_error_gives_each_reason_once_punctuated(gundi):
+    gundi.destinations = [destination("Reserve"), destination("Partner", owner="org-2")]
+    gundi.answers["id-Reserve"] = httpx.Response(503, text="later")
+    with pytest.raises(event_type.EventTypeSetupError) as raised:
+        await event_type.create_default_event_type("integration-1", "monitoring")
+    message = raised.value.message
+    assert ".)" not in message and ".." not in message
+    assert "Partner: skipped (Belongs to another organization" in message

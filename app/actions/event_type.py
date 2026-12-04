@@ -5,6 +5,7 @@ This connector asks Gundi to run that action at each connected EarthRanger site,
 so it never sees the site's credentials.
 """
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -66,9 +67,18 @@ def _owner_id(integration):
     return str(owner.id) if owner is not None and getattr(owner, "id", None) else None
 
 
+OTHER_ORGANIZATION = (
+    "Belongs to another organization. Run Create Event Type from the EarthRanger integration there."
+)
+UNKNOWN_ORGANIZATION = (
+    "Gundi did not say which organization owns it. Run Create Event Type from the "
+    "EarthRanger integration itself."
+)
+
+
 async def _earthranger_destinations(gundi: GundiClient, integration_id: str) -> tuple[list, list]:
     """The EarthRanger sites the integration feeds, as Gundi describes them: those
-    of the integration's own organization, and those of other organizations.
+    of the integration's own organization, and the rest, each with why it is left out.
 
     Gundi runs the action on this connector's word, without asking whether the
     person who started it may manage the destination. Someone who manages this
@@ -90,9 +100,23 @@ async def _earthranger_destinations(gundi: GundiClient, integration_id: str) -> 
             "This integration has no EarthRanger destination. Connect it to one first."
         )
     owner = _owner_id(connection.provider)
-    own = [site for site in sites if owner and _owner_id(site) == owner]
-    others = [site for site in sites if site not in own]
+    if owner is None:
+        raise EventTypeSetupError(
+            "Gundi did not say which organization owns this integration, so its EarthRanger "
+            "destinations could not be matched to it. Nothing ran."
+        )
+    own = [site for site in sites if _owner_id(site) == owner]
+    others = [
+        (site, OTHER_ORGANIZATION if _owner_id(site) else UNKNOWN_ORGANIZATION)
+        for site in sites
+        if site not in own
+    ]
     if not own:
+        if all(reason == UNKNOWN_ORGANIZATION for _, reason in others):
+            raise EventTypeSetupError(
+                "Gundi did not say which organization owns the EarthRanger destinations of "
+                "this integration. Nothing ran."
+            )
         raise IntegrationConfigurationError(
             "The EarthRanger destinations of this integration belong to another organization. "
             "Run Create Event Type from the EarthRanger integration there."
@@ -100,13 +124,23 @@ async def _earthranger_destinations(gundi: GundiClient, integration_id: str) -> 
     return own, others
 
 
+async def _has_create_action(gundi: GundiClient, site) -> bool:
+    try:
+        details = await gundi.get_integration_details(site.id)
+    except (GundiAPIError, httpx.TransportError) as exc:
+        status = getattr(exc, "status_code", None)
+        said = f"HTTP {status}" if status else type(exc).__name__
+        raise EventTypeSetupError(
+            f"Gundi could not describe the EarthRanger integration {site.name} ({said}). "
+            "Nothing ran at any destination."
+        ) from exc
+    return CREATE_ACTION in {action.value for action in details.type.actions or []}
+
+
 async def _require_create_action(gundi: GundiClient, sites: list) -> None:
     """Refuse before anything runs if an EarthRanger integration lacks the action."""
-    outdated = []
-    for site in sites:
-        details = await gundi.get_integration_details(site.id)
-        if CREATE_ACTION not in {action.value for action in details.type.actions or []}:
-            outdated.append(site.name)
+    has_action = await asyncio.gather(*(_has_create_action(gundi, site) for site in sites))
+    outdated = [site.name for site, found in zip(sites, has_action) if not found]
     if outdated:
         raise IntegrationConfigurationError(
             f"The EarthRanger integration {', '.join(outdated)} has no Create Event Type action. "
@@ -146,6 +180,17 @@ async def _create_at(gundi: GundiClient, destination, settings: dict) -> dict:
             f"Gundi {waited} while Create Event Type ran at {name}, so the event type "
             "may or may not have been created. Run the action again to find out."
         ) from exc
+    except EventTypeSetupError:
+        raise
+    except ValueError:
+        outcome = None  # An answer that is not JSON.
+    except Exception as exc:
+        # Anything else, such as this connector's own Gundi login failing. Kept as
+        # this destination's outcome so the other destinations are still reported.
+        raise EventTypeSetupError(
+            f"Create Event Type could not be run at {name} ({type(exc).__name__}), so the "
+            "event type may or may not have been created. Run the action again to find out."
+        ) from exc
     if not isinstance(outcome, dict) or outcome.get("status") not in ("created", "already_exists"):
         raise EventTypeSetupError(
             f"The EarthRanger integration {name} gave no clear answer about the event type."
@@ -166,36 +211,41 @@ async def _create_at(gundi: GundiClient, destination, settings: dict) -> dict:
 
 
 def _summary(result: dict) -> str:
+    detail = result.get("error") or result.get("reason")
     status = result["status"].replace("_", " ")
-    return f"{result['destination']}: {status}" + (f" ({result['error']})" if "error" in result else "")
+    return f"{result['destination']}: {status}" + (f" ({detail.rstrip('.')})" if detail else "")
+
+
+async def _attempt(gundi: GundiClient, site, settings: dict):
+    """One destination's result, with the failure behind it if it failed."""
+    try:
+        return await _create_at(gundi, site, settings), None
+    except EventTypeSetupError as exc:
+        failed = {
+            "destination": site.name, "event_type": settings["value"],
+            "status": "failed", "error": exc.message,
+        }
+        return failed, exc
 
 
 async def create_default_event_type(integration_id: str, category: str) -> dict:
     """Create the default event type at every EarthRanger destination that lacks it.
 
     Every destination is tried, so one failure does not hide what happened at the
-    others; the error then says how each one went.
+    others; the error then says how each one went. The destinations are asked at
+    the same time, so the wait is that of the slowest one and stays well inside
+    the time the runner gives an action.
     """
     settings = event_type_settings(category)
     async with GundiClient(data_timeout=ACTION_TIMEOUT_SECONDS) as gundi:
         sites, others = await _earthranger_destinations(gundi, integration_id)
         await _require_create_action(gundi, sites)
-        results, first_failure = [], None
-        for site in sites:
-            try:
-                results.append(await _create_at(gundi, site, settings))
-            except EventTypeSetupError as exc:
-                first_failure = first_failure or exc
-                results.append({
-                    "destination": site.name, "event_type": settings["value"],
-                    "status": "failed", "error": exc.message,
-                })
+        attempts = await asyncio.gather(*(_attempt(gundi, site, settings) for site in sites))
+    results = [result for result, _ in attempts]
+    first_failure = next((failure for _, failure in attempts if failure is not None), None)
     results += [
-        {
-            "destination": site.name, "event_type": settings["value"], "status": "skipped",
-            "reason": "Belongs to another organization. Run Create Event Type from the EarthRanger integration there.",
-        }
-        for site in others
+        {"destination": site.name, "event_type": settings["value"], "status": "skipped", "reason": reason}
+        for site, reason in others
     ]
     if first_failure is not None:
         if len(results) == 1:

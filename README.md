@@ -217,11 +217,12 @@ When the destination fails, Gundi reports only that it failed: the reason is in 
 EarthRanger integration's activity log. The EarthRanger integration type must include the
 action in the Gundi environment, or this connector says so and runs nothing.
 
-- **Several destinations.** Every destination is tried. If one fails, the action fails and
-  the error says how each destination went. Running it again is safe.
+- **Several destinations.** Every destination is tried, all at the same time. If one fails,
+  the action fails and the error says how each destination went. Running it again is safe.
 - **Other organizations.** A destination owned by another organization than this
   integration is skipped, and the result says so. Run Create Event Type from the
-  EarthRanger integration there.
+  EarthRanger integration there. The same goes for a destination whose owner Gundi does
+  not give.
 - **No answer in time.** The connector waits two minutes for each destination. After that
   the event type may or may not exist; run the action again to find out.
 
