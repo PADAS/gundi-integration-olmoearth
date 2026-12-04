@@ -105,13 +105,15 @@ Do not put real secrets in notes or committed examples. An EarthRanger admin log
 
 | File | Responsibility |
 | --- | --- |
-| `configurations.py` | Form fields and validation |
-| `handlers.py` | Gundi action wiring |
-| `client.py` | OlmoEarth HTTP calls and API schemas |
-| `monitor.py` | Submission, polling, pagination and recovery |
-| `monitor_state.py` | Ledger models (jobs, site records, outbox) and monitor identity |
-| `delivery.py` | One-shot Gundi posting and acknowledgement check |
-| `change_events.py` | Dates, site IDs and event payloads |
+| `actions/configurations.py` | Form fields and validation |
+| `actions/handlers.py` | Gundi action wiring |
+| `actions/tasked_monitor.py` | Submission, polling, pagination and recovery; features to detections |
+| `actions/tasked_state.py` | Tasked ledger models (jobs, schedule) and monitor identity |
+| `olmoearth/client.py` | OlmoEarth HTTP calls and API schemas |
+| `olmoearth/detection.py` | The source-independent `Detection` and change dates |
+| `olmoearth/change_events.py` | Site IDs and event payloads |
+| `olmoearth/ledger.py` | Site records, outbox and thumbnail records |
+| `olmoearth/delivery.py` | One-shot Gundi posting and acknowledgement check |
 | Shared `routers/actions.py` | Runner HTTP action endpoints |
 | Shared services | Gundi authentication/configuration, Redis and ingestion |
 

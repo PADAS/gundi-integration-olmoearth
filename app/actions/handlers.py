@@ -1,17 +1,22 @@
-"""Gundi actions for scheduling and collecting an OlmoEarth LCC monitor."""
+"""Gundi actions for scheduling and collecting an OlmoEarth LCC monitor.
+
+Only tasked monitors exist so far; this module will pick a monitor by the form's
+"How often" choice once global monitors arrive.
+"""
 
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
 from app import settings
 from app.actions.core import ReferenceDataResponse, ReferenceOption, action_title
+from app.olmoearth import client
+from app.olmoearth.delivery import GundiEventSender
 from app.services.action_scheduler import crontab_schedule
 from app.services.activity_logger import activity_logger
 from app.services.errors import IntegrationConfigurationError
 from app.services.state import IntegrationStateManager
 from app.services.utils import find_config_for_action
 
-from . import client
 from .configurations import (
     AuthenticateConfig,
     ListModelsConfig,
@@ -19,9 +24,8 @@ from .configurations import (
     PullEventsConfig,
     SubmitPredictionsConfig,
 )
-from .delivery import GundiEventSender
-from .monitor import Monitor
-from .monitor_state import STATE_ACTION
+from .tasked_monitor import Monitor
+from .tasked_state import STATE_ACTION
 
 state_manager = IntegrationStateManager()
 # The runner cancels every action after MAX_ACTION_EXECUTION_TIME, so a run always

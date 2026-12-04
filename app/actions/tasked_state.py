@@ -1,4 +1,4 @@
-"""The monitor's persisted ledger and the identity that keeps configurations isolated."""
+"""A tasked monitor's persisted ledger and the identity that keeps configurations isolated."""
 
 import json
 from datetime import date, datetime
@@ -6,6 +6,8 @@ from enum import Enum
 from typing import Optional
 
 from pydantic import BaseModel, Field
+
+from app.olmoearth.ledger import Outbox, SiteRecord, ThumbnailDelivery
 
 from .configurations import PullEventsConfig
 
@@ -46,33 +48,6 @@ class Job(BaseModel):
     status: JobStatus = JobStatus.PENDING
     offset: int = 0
     error: Optional[str] = None
-
-
-class SiteRecord(BaseModel):
-    """What has been alerted at one site (a ``site_id`` cell) across predictions."""
-
-    first_seen_at: datetime
-    last_prediction_id: str
-    # Each change type seen at the site, with the prediction that first reported it.
-    change_types: dict[str, str] = Field(default_factory=dict)
-    predictions: int = 1
-
-
-class Outbox(BaseModel):
-    """One page's delivery; the job's offset advances only once Gundi accepts it."""
-
-    job_name: str
-    events: list[dict]
-    next_offset: int
-    complete: bool
-
-
-class ThumbnailDelivery(BaseModel):
-    event_id: str
-    event: dict
-    side: str
-    attempts: int = 0
-    selection: Optional[dict] = None
 
 
 class MonitorState(BaseModel):

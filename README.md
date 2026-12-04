@@ -62,7 +62,7 @@ The area and selected post-change labels filter features. Opening EarthRanger do
 trigger inference: it displays events delivered through Gundi.
 
 The model reference time is the schedule slot minus 14 days (`IMAGERY_LAG_DAYS` in
-`monitor.py`; verify for the chosen model). Start and end are both that reference time. The model's
+`tasked_monitor.py`; verify for the chosen model). Start and end are both that reference time. The model's
 own configuration determines its imagery lookbehind. Frequency does not set that
 lookbehind or imply event-date precision. Annual sampling is not a promise of exhaustive
 annual coverage. Missed slots catch up oldest first, with at most one job in flight.
@@ -77,7 +77,7 @@ runs once, so saving the form again does not resend it.
 - `event_details` fills the EarthRanger "OlmoEarth Detection" form by its field keys:
   `change_outcome`, `class_id`, `area_sq_km`, `oe_created_at`, `oe_prediction_result_id`,
   `oe_prediction_result_file_id`, and `oe_start_time`/`oe_end_time` (the change window,
-  `ts_start`/`ts_end`). The form-key mapping is `FORM_FIELDS` in `change_events.py`.
+  `ts_start`/`ts_end`). The form-key mapping is `FORM_FIELDS` in `app/olmoearth/change_events.py`.
   It is an estimate; `event_details.change_date_precision` (set in code per model) says how coarse.
 - `first_discovered_at` is when the connector found the polygon. A late-discovered change
   is retained even if its estimated date predates the last poll.
@@ -166,14 +166,24 @@ Large-result export and downstream event updates are follow-up work.
 
 ## Code layout
 
+Code every kind of monitor shares lives in `app/olmoearth/` and must not import from
+`app/actions/`. Code for one kind of monitor lives in `app/actions/`. Only tasked
+(prediction-per-slot) monitors exist today; a global monitor reading OlmoEarth's monthly
+change map will sit beside them, and the two may later become separate connectors.
+
 - `app/routers/actions.py`: shared HTTP routes for executing Gundi actions.
 - `app/actions/configurations.py`: partner form settings and validation.
-- `app/actions/client.py`: OlmoEarth HTTP requests and API payload schemas.
 - `app/actions/handlers.py`: connects Gundi actions to the monitor.
-- `app/actions/monitor.py`: submission, collection, pagination and delivery recovery.
-- `app/actions/monitor_state.py`: the persisted ledger (jobs, events, outbox) and monitor identity.
-- `app/actions/delivery.py`: one-shot Gundi delivery and acknowledgement check.
-- `app/actions/change_events.py`: date parsing, site IDs and event construction.
+- `app/actions/tasked_monitor.py`: submission, collection, pagination and delivery recovery;
+  turns features-search polygons into detections.
+- `app/actions/tasked_state.py`: the tasked monitor's ledger (jobs, schedule) and identity.
+- `app/olmoearth/client.py`: OlmoEarth HTTP requests and API payload schemas.
+- `app/olmoearth/detection.py`: the `Detection` every source produces, and date parsing.
+- `app/olmoearth/change_events.py`: site IDs and the EarthRanger event payload.
+- `app/olmoearth/ledger.py`: site records, outbox and thumbnail records.
+- `app/olmoearth/delivery.py`: one-shot Gundi delivery and acknowledgement check.
+- `app/olmoearth/imagery.py`: before/after satellite thumbnail selection.
+- `app/olmoearth/geometry.py`: polygon validation.
 
 Shared runner code in `app/services` comes from the upstream action-runner template and is
 unchanged; the connector only calls its existing helpers.

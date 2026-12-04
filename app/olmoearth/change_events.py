@@ -1,0 +1,167 @@
+"""Key detections to a site and build the Gundi event payloads EarthRanger receives.
+
+Every detection becomes an event. Each one carries a ``site_id`` (the geohash
+cell containing the polygon) and is marked as a new site, a new change type at a
+known site, or a site seen before, so repeats stay visible but recognizable.
+
+The payload is the contract with EarthRanger: every kind of monitor builds its
+events here, so they cannot drift apart.
+"""
+
+from dataclasses import dataclass
+from datetime import date, datetime, time, timezone
+from typing import Optional
+from uuid import NAMESPACE_URL, uuid5
+
+from .detection import (
+    CHANGE_END_PROPERTY,
+    Detection,
+    InvalidDetectionError,
+    parse_change_date,
+)
+from .geometry import polygon_shape
+from .ledger import NEW_CHANGE_TYPE, NEW_SITE, SEEN_BEFORE, SiteRecord, observe
+
+# site_id is "gh7:" plus the 7-character geohash (a cell about 150 m across) of a
+# point inside the polygon. A site that drifts or grows across a cell edge gets a
+# second ID and is reported as new. A stand-in until OlmoEarth assigns its own site
+# or track IDs; the scheme prefix keeps the two kinds of ID from colliding.
+SITE_PRECISION = 7
+
+# How precise the LCC model's change dates are. A property of the model, not a
+# partner setting; revisit when the model's date output is settled.
+CHANGE_DATE_PRECISION = "month"
+
+# event_details keys that the EarthRanger "OlmoEarth Detection" form displays, and
+# the detection property each is filled from. The form's start and end times are the
+# change window (ts_start/ts_end), not OlmoEarth's imagery window (oe_start_time).
+FORM_START_TIME = "oe_start_time"
+FORM_END_TIME = "oe_end_time"
+FORM_FIELDS = {
+    "change_outcome": "post_change",
+    "class_id": "oe_class_id",
+    "area_sq_km": "oe_area_sq_km",
+    "oe_created_at": "oe_created_at",
+    "oe_prediction_result_id": "oe_prediction_result_id",
+    "oe_prediction_result_file_id": "oe_prediction_result_file_id",
+}
+
+_GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+
+@dataclass(frozen=True)
+class EventContext:
+    """Where a batch of detections came from, and how their events are labelled."""
+
+    integration_id: str
+    now: datetime
+    event_type: str
+    model_id: str
+    # Repeats are counted per run: a prediction for a tasked monitor.
+    run_id: str
+    # The result the detections were read from; with the detection ID, it makes
+    # each event's external ID.
+    result_id: str
+    reference_time: str
+    # A viewer link without the map position, which each event appends; None when
+    # the run has no viewer.
+    viewer_url: Optional[str] = None
+
+
+def _utc_midnight(day: date) -> str:
+    return datetime.combine(day, time(), timezone.utc).isoformat()
+
+
+def form_fields(detection: Detection) -> dict:
+    """The EarthRanger form's fields for one detection; absent properties are left out."""
+    raw = detection.properties
+    fields = {key: raw[name] for key, name in FORM_FIELDS.items() if name in raw}
+    fields[FORM_START_TIME] = _utc_midnight(detection.changed_on)
+    if CHANGE_END_PROPERTY in raw:
+        fields[FORM_END_TIME] = _utc_midnight(parse_change_date(raw[CHANGE_END_PROPERTY]))
+    return fields
+
+
+def geohash(lat: float, lon: float, precision: int) -> str:
+    lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
+    bits, cell, even, out = 0, 0, True, []
+    while len(out) < precision:
+        span = lon_range if even else lat_range
+        value = lon if even else lat
+        middle = (span[0] + span[1]) / 2
+        cell <<= 1
+        if value >= middle:
+            cell |= 1
+            span[0] = middle
+        else:
+            span[1] = middle
+        even = not even
+        bits += 1
+        if bits == 5:
+            out.append(_GEOHASH_ALPHABET[cell])
+            bits, cell = 0, 0
+    return "".join(out)
+
+
+def event_id(integration_id: str, result_id: str, detection_id: str) -> str:
+    """The stable Gundi external ID for one detection in one result."""
+    return str(uuid5(NAMESPACE_URL, f"{integration_id}:{result_id}:{detection_id}"))
+
+
+def build_event(
+    detection: Detection, context: EventContext, sites: dict[str, SiteRecord]
+) -> dict:
+    """Build the Gundi event for one monitored detection and record its site.
+
+    Mutates only ``sites``, the caller's working copy of the site records; performs
+    no persistence or network operations.
+    """
+    try:
+        geom = polygon_shape(detection.geometry)
+    except ValueError as exc:
+        raise InvalidDetectionError(
+            f"Detection {detection.id} geometry is not a valid regional polygon."
+        ) from exc
+    point = geom.representative_point()
+    site = f"gh{SITE_PRECISION}:{geohash(point.y, point.x, SITE_PRECISION)}"
+    change_type = detection.change_type
+    kind, record = observe(sites, site, change_type, context.run_id, context.now)
+    label = change_type.replace("_", " ")
+    title = {
+        NEW_SITE: f"OlmoEarth: {label} (new site)",
+        NEW_CHANGE_TYPE: f"OlmoEarth: {label} (new change at known site)",
+        SEEN_BEFORE: f"OlmoEarth: {label} (seen before, {record.predictions} predictions)",
+    }[kind]
+    props = detection.model_properties()
+    props.update(
+        {
+            "prediction_id": context.run_id,
+            "prediction_result_id": context.result_id,
+            "external_event_id": event_id(
+                context.integration_id, context.result_id, detection.id
+            ),
+            "feature_id": detection.id,
+            "model_id": context.model_id,
+            "first_discovered_at": context.now.isoformat(),
+            "estimated_change_date": detection.changed_on.isoformat(),
+            "change_date_precision": CHANGE_DATE_PRECISION,
+            "prediction_reference_time": context.reference_time,
+            "site_id": site,
+            "detection_kind": kind,
+            **form_fields(detection),
+        }
+    )
+    if context.viewer_url:
+        props["prediction_viewer_url"] = (
+            f"{context.viewer_url}#13.95/{point.y:.6f}/{point.x:.6f}"
+        )
+    return {
+        "title": title,
+        "event_type": context.event_type,
+        "source": f"olmoearth-monitor:{context.integration_id}",
+        "recorded_at": _utc_midnight(detection.changed_on),
+        # EarthRanger polygon events take a GeoJSON Feature (or FeatureCollection)
+        # and reject a point location alongside it.
+        "geometry": {"type": "Feature", "geometry": detection.geometry, "properties": {}},
+        "event_details": props,
+    }

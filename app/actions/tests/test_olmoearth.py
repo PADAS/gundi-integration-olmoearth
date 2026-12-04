@@ -13,21 +13,23 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
-from app.actions import client, handlers
-from app.actions.change_events import geohash, parse_change_date
+from app.actions import handlers
 from app.actions.configurations import (
     Cadence,
     PullEventsConfig,
     SubmitPredictionsConfig,
 )
-from app.actions import monitor as monitor_module
-from app.actions.monitor import (
+from app.actions import tasked_monitor as monitor_module
+from app.actions.tasked_monitor import (
     Monitor,
     build_feature_query,
     schedule_slot,
 )
-from app.actions.delivery import GundiEventSender
-from app.actions.monitor_state import STATE_ACTION, Job
+from app.actions.tasked_state import STATE_ACTION, Job
+from app.olmoearth import client
+from app.olmoearth.change_events import geohash
+from app.olmoearth.delivery import GundiEventSender
+from app.olmoearth.detection import parse_change_date
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -789,7 +791,7 @@ async def test_event_sender_posts_once_per_call_and_reuses_its_client(mocker):
         post_events=AsyncMock(side_effect=httpx.ReadTimeout("lost acknowledgement"))
     )
     lookup = mocker.patch(
-        "app.actions.delivery.get_gundi_client", AsyncMock(return_value=client_)
+        "app.olmoearth.delivery.get_gundi_client", AsyncMock(return_value=client_)
     )
     sender = GundiEventSender("integration-1")
     for _ in range(2):
@@ -805,7 +807,7 @@ async def test_event_sender_posts_once_per_call_and_reuses_its_client(mocker):
 )
 async def test_event_sender_rejects_unclean_acknowledgement(mocker, response):
     client_ = SimpleNamespace(post_events=AsyncMock(return_value=response))
-    mocker.patch("app.actions.delivery.get_gundi_client", AsyncMock(return_value=client_))
+    mocker.patch("app.olmoearth.delivery.get_gundi_client", AsyncMock(return_value=client_))
     with pytest.raises(IntegrationBadResponseError):
         await GundiEventSender("integration-1").send([{"title": "test"}])
 
@@ -1326,7 +1328,7 @@ async def test_null_viewer_write_response_is_classified():
 
 @pytest.mark.asyncio
 async def test_thumbnails_are_queued_with_event_acknowledgement(config, api, store):
-    from app.actions.monitor_state import Outbox
+    from app.olmoearth.ledger import Outbox
     config.include_thumbnails = True
     monitor = await seed(config, api, store)
     await monitor.load()

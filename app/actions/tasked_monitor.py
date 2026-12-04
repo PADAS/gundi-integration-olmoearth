@@ -1,4 +1,7 @@
-"""Orchestrate prediction submission, result collection, and recoverable delivery."""
+"""A tasked (sub-monthly) monitor: submit predictions, collect their results, deliver.
+
+It reads detections from the features search of each prediction's vector result.
+"""
 
 import asyncio
 import calendar
@@ -6,17 +9,9 @@ from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 
-from app.services.activity_logger import LogLevel, log_action_activity
-from app.services.errors import (
-    IntegrationConnectionError,
-    IntegrationBadResponseError,
-    IntegrationConfigurationError,
-    IntegrationError,
-)
-from app.services.state import IntegrationStateManager
-
-from .change_events import InvalidFeatureError, classify, prepare_event
-from .client import (
+from app.olmoearth.change_events import EventContext, build_event
+from app.olmoearth.client import (
+    Feature,
     FeatureSearchRequest,
     KeywordFilter,
     OlmoEarthClient,
@@ -26,17 +21,31 @@ from .client import (
     StringFilter,
     is_transient,
 )
+from app.olmoearth.delivery import GundiEventSender
+from app.olmoearth.detection import (
+    CHANGE_DATE_PROPERTY,
+    Detection,
+    InvalidDetectionError,
+    parse_change_date,
+)
+from app.olmoearth.imagery import select_thumbnail
+from app.olmoearth.ledger import Outbox, ThumbnailDelivery
+from app.services.activity_logger import LogLevel, log_action_activity
+from app.services.errors import (
+    IntegrationConnectionError,
+    IntegrationBadResponseError,
+    IntegrationConfigurationError,
+    IntegrationError,
+)
+from app.services.state import IntegrationStateManager
+
 from .configurations import Cadence, PullEventsConfig
-from .delivery import GundiEventSender
-from .imagery import select_thumbnail
-from .monitor_state import (
+from .tasked_state import (
     ACTIVE_JOB_STATUSES,
     STATE_ACTION,
     Job,
     JobStatus,
     MonitorState,
-    Outbox,
-    ThumbnailDelivery,
     monitor_identity,
     monitor_schedule,
 )
@@ -83,6 +92,53 @@ def build_feature_query(
                 keyword_filter=KeywordFilter(inc=job.selected_types),
             )
         ],
+    )
+
+
+def detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
+    """The detection a feature holds if the job monitors it, else None.
+
+    Raises InvalidDetectionError if a monitored feature has no usable date, ID or
+    geometry.
+    """
+    props = feature.properties.model_properties()
+    change_type = props.get("post_change")
+    if change_type not in job.selected_types:
+        return None
+    changed = parse_change_date(props.get(CHANGE_DATE_PROPERTY))
+    if job.changes_since and changed < job.changes_since:
+        return None
+    if feature.id is None or feature.geometry is None:
+        raise InvalidDetectionError(
+            f"Detection {feature.id} has no stable feature ID or polygon geometry."
+        )
+    return Detection(
+        id=feature.id,
+        geometry=feature.geometry.dict(exclude_none=True),
+        change_type=change_type,
+        changed_on=changed,
+        properties=feature.properties.dict(exclude_none=True),
+    )
+
+
+def event_context(
+    job: Job, config: PullEventsConfig, integration_id: str, now: datetime, base_url: str
+) -> EventContext:
+    viewer_url = None
+    if job.viewer_config_id:
+        viewer_url = (
+            f"{base_url}/viewer/{job.viewer_config_id}?color_by=post_change"
+            f"&prediction_ids={job.prediction_id}"
+        )
+    return EventContext(
+        integration_id=integration_id,
+        now=now,
+        event_type=config.event_type,
+        model_id=str(config.model_id),
+        run_id=job.prediction_id,
+        result_id=job.result_id,
+        reference_time=job.reference_time,
+        viewer_url=viewer_url,
     )
 
 
@@ -430,22 +486,16 @@ class Monitor:
             return []
         # A working copy: an invalid page leaves the committed site records untouched.
         sites = {site: record.copy(deep=True) for site, record in self.state.sites.items()}
+        context = event_context(
+            job, self.config, self.integration_id, self.now, self.api.base_url
+        )
         try:
             events = [
-                prepare_event(
-                    feature,
-                    found,
-                    job,
-                    self.config,
-                    sites,
-                    integration_id=self.integration_id,
-                    now=self.now,
-                    viewer_base_url=self.api.base_url,
-                )
+                build_event(detection, context, sites)
                 for feature in response.records
-                if (found := classify(feature, job, self.config))
+                if (detection := detection_from_feature(feature, job))
             ]
-        except InvalidFeatureError as exc:
+        except InvalidDetectionError as exc:
             # Never skip a detection silently: stop the job at this page.
             await self._stop_job(job, JobStatus.FAILED, f"At offset {job.offset}: {exc}")
             raise
