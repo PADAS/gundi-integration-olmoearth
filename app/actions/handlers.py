@@ -19,11 +19,12 @@ from .configurations import (
     ListModelsConfig,
     ListProjectsConfig,
     PullEventsConfig,
+    ResetMonitorConfig,
     SubmitPredictionsConfig,
 )
 from .delivery import GundiEventSender
 from .event_type import create_default_event_type
-from .monitor import Monitor
+from .monitor import Monitor, reset_monitor
 from .monitor_state import STATE_ACTION
 
 state_manager = IntegrationStateManager()
@@ -168,3 +169,29 @@ async def action_create_event_type(
 ) -> dict:
     """Add the default event type to each connected EarthRanger site that lacks it."""
     return await create_default_event_type(str(integration.id), action_config.category)
+
+
+@action_title("Reset Monitor")
+@activity_logger()
+async def action_reset_monitor(integration, action_config: ResetMonitorConfig) -> dict:
+    """Forget the monitor's saved state, so it starts again from its settings.
+
+    For a monitor whose project was changed, or a test monitor to start over. It
+    needs no monitor settings and no OlmoEarth token: it only removes what is saved.
+    """
+    if action_config.confirm_on != datetime.now(timezone.utc).date():
+        raise IntegrationConfigurationError(
+            "Reset Monitor was not confirmed. Set \"Confirm with today's date (UTC)\" "
+            "to today's date and run it again. Nothing was changed."
+        )
+    integration_id = str(integration.id)
+    # The same lock as the other actions: a run in progress would write the state
+    # back after it was removed.
+    if not await state_manager.set_if_absent(
+        integration_id, STATE_ACTION, source_id="lock", ttl_seconds=RUN_LOCK_TTL_SECONDS
+    ):
+        return {"status": "already_running"}
+    try:
+        return await reset_monitor(state_manager, integration_id)
+    finally:
+        await state_manager.delete_state(integration_id, STATE_ACTION, source_id="lock")
