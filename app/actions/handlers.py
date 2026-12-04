@@ -14,12 +14,14 @@ from app.services.utils import find_config_for_action
 from . import client
 from .configurations import (
     AuthenticateConfig,
+    CreateEventTypeConfig,
     ListModelsConfig,
     ListProjectsConfig,
     PullEventsConfig,
     SubmitPredictionsConfig,
 )
 from .delivery import GundiEventSender
+from .event_type import create_default_event_type
 from .monitor import Monitor
 from .monitor_state import STATE_ACTION
 
@@ -135,3 +137,11 @@ async def action_submit_predictions(
 async def action_pull_events(integration, action_config: PullEventsConfig) -> dict:
     return await run_monitor(integration, action_config, Monitor.collect)
 
+
+@action_title("Create EarthRanger Event Type")
+@activity_logger()
+async def action_create_event_type(
+    integration, action_config: CreateEventTypeConfig
+) -> dict:
+    """Add the default event type to each connected EarthRanger site that lacks it."""
+    return await create_default_event_type(str(integration.id), action_config.category)

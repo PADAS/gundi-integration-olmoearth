@@ -195,8 +195,10 @@ def test_monitor_form_requires_selection_and_valid_polygon(config):
             PullEventsConfig.parse_obj({**config.dict(), **changes})
 
 
-def test_area_is_pasted_as_text(config):
+def test_area_is_drawn_on_the_map_and_kept_as_text(config):
+    """The portal's polygon widget draws or imports the area and stores GeoJSON text."""
     assert PullEventsConfig.schema()["properties"]["area_of_interest"]["type"] == "string"
+    assert PullEventsConfig.ui_schema()["area_of_interest"]["ui:widget"] == "polygon"
     pasted = {**config.dict(), "area_of_interest": json.dumps(config.area_of_interest)}
     assert PullEventsConfig.parse_obj(pasted).area_of_interest == config.area_of_interest
 
