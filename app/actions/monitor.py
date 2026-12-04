@@ -5,7 +5,7 @@ import calendar
 import logging
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional
+from typing import Optional, Union
 
 from app.services.activity_logger import LogLevel, log_action_activity
 from app.services.errors import (
@@ -28,7 +28,7 @@ from .client import (
     StringFilter,
     is_transient,
 )
-from .configurations import Cadence, PullEventsConfig
+from .configurations import MAX_IMAGERY_LAG_DAYS, Cadence, PullEventsConfig
 from .delivery import GundiDeliveryError, GundiEventSender, GundiRejectedEvents
 from .imagery import select_thumbnail
 from .monitor_state import (
@@ -47,9 +47,6 @@ from .monitor_state import (
 RESULT_WINDOW = 10000
 FEATURE_PAGE_SIZE = 100
 PAGES_PER_POLL = 5
-# Each prediction's reference date precedes its schedule slot by this much, so the
-# imagery for the slot exists; verify against the chosen model.
-IMAGERY_LAG_DAYS = 14
 # A prediction still unfinished this long after submission (stalled, or in a status
 # the monitor does not know) fails its job, so the monitor moves on to the next slot.
 MAX_PREDICTION_WAIT = timedelta(days=3)
@@ -69,6 +66,9 @@ REJECTIONS_PER_LOG_ENTRY = 20
 # The action id that collection logs under in the portal.
 COLLECT_ACTION = "pull_events"
 
+# A stated lookahead beyond this is taken for something other than months.
+MAX_LOOKAHEAD_MONTHS = 120
+
 logger = logging.getLogger(__name__)
 
 
@@ -79,9 +79,13 @@ def schedule_slot(config: PullEventsConfig, index: int) -> date:
     months = {Cadence.MONTHLY: 1, Cadence.QUARTERLY: 3, Cadence.ANNUAL: 12}[
         config.cadence
     ] * index
-    year, month = divmod(anchor.year * 12 + anchor.month - 1 + months, 12)
+    return add_months(anchor, months)
+
+
+def add_months(day: date, months: int) -> date:
+    year, month = divmod(day.year * 12 + day.month - 1 + months, 12)
     month += 1
-    return date(year, month, min(anchor.day, calendar.monthrange(year, month)[1]))
+    return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
 
 
 def build_feature_query(
@@ -119,6 +123,8 @@ class Monitor:
         self.state: MonitorState
         # Events this run set aside because Gundi rejected them.
         self.rejected = 0
+        # What OlmoEarth said about the active prediction when this run asked.
+        self.olmoearth_status: Optional[str] = None
 
     async def load(self):
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
@@ -219,6 +225,69 @@ class Monitor:
         slot = schedule_slot(self.config, self.state.next_slot)
         return slot, slot.isoformat(), False
 
+    async def _lookahead_months(self, model_id: str) -> Union[int, str]:
+        """How many months of imagery after the reference date the model needs, as
+        far as OlmoEarth says, or why that is not known: "skipped" when the model
+        could not be read, "not_stated" when it does not say, "unreadable" when what
+        it says is not a number of months this check can use. Only models built with
+        Studio's wizard say; the unit is not documented and was read off a refused
+        prediction, whose window ended that many calendar months after its
+        reference date."""
+        try:
+            # One try: the check is a courtesy, and must not hold up the POST with
+            # retries. OlmoEarth still refuses what it cannot run.
+            model = await self.api.get_model(model_id, attempts=1)
+        except IntegrationError as exc:
+            logger.warning("Could not read model %s before submitting: %s", model_id, exc)
+            return "skipped"
+        months = (model.wizard_answers or {}).get("lookahead_duration")
+        if months is None or months == 0 and not isinstance(months, bool):
+            return "not_stated"
+        if isinstance(months, float) and months.is_integer():
+            months = int(months)
+        if (
+            isinstance(months, bool)
+            or not isinstance(months, int)
+            or not 0 < months <= MAX_LOOKAHEAD_MONTHS
+        ):
+            logger.warning("Model %s states a lookahead this check cannot use", model_id)
+            return "unreadable"
+        return months
+
+    async def _require_past_imagery(self, slot: date, model_id: str) -> str:
+        """Stop before sending a prediction OlmoEarth would refuse because the
+        model's imagery window ends in the future. Nothing is saved, so the same
+        prediction date is tried again once the lag is long enough. Returns how the
+        check went, for the action's result."""
+        months = await self._lookahead_months(model_id)
+        if isinstance(months, str):
+            return months
+        today = self.now.date()
+        lag = self.config.imagery_lag_days
+        window_end = add_months(slot - timedelta(days=lag), months)
+        # The window has to end before today: OlmoEarth compares it with the time
+        # of asking, and a model's last observation can run past midnight.
+        if window_end < today:
+            return "passed"
+        # The shortest lag that works differs by a few days from one prediction date
+        # to the next, with the lengths of the months in between. This one works for
+        # every date: no month is longer than 31 days.
+        needed = 31 * months + 1
+        advice = (
+            f"Set Imagery lag (days) to at least {needed}, or choose a model that only "
+            "looks back."
+            if needed <= MAX_IMAGERY_LAG_DAYS
+            else f"No imagery lag the setting allows (up to {MAX_IMAGERY_LAG_DAYS} days) "
+            "is long enough for every prediction date. Choose a model that only looks back."
+        )
+        raise IntegrationConfigurationError(
+            f"The LCC model needs imagery for {months} months after each prediction's "
+            f"reference date. With an imagery lag of {lag} days, the prediction for "
+            f"{slot.isoformat()} would need imagery up to {window_end.isoformat()}, "
+            "which is not yet in the past, and OlmoEarth would refuse it. "
+            f"{advice} Nothing was submitted."
+        )
+
     def _prediction_name(self, label: str) -> str:
         # Unique per monitor and slot, so a POST whose outcome was lost is found by
         # name on the next run instead of being sent twice.
@@ -237,17 +306,35 @@ class Monitor:
             return {"status": "not_due", "next_prediction_date": slot.isoformat()}
         area = self.config.area_of_interest
         project_id, model_id = str(self.config.project_id), str(self.config.model_id)
+        # The reference date precedes the slot by the configured lag, so the imagery
+        # the model needs exists: what it looks back on and, for a model that also
+        # looks ahead of its reference date, what follows it.
         reference = datetime.combine(
-            slot - timedelta(days=IMAGERY_LAG_DAYS), time(), timezone.utc
+            slot - timedelta(days=self.config.imagery_lag_days), time(), timezone.utc
         ).isoformat()
         name = self._prediction_name(label)
         prediction = await self._find_prediction(name, project_id)
         recovered = prediction is not None
+        lookahead_check = None
         if recovered:
             # Sent in an earlier run whose answer was lost, perhaps with the model
-            # of then; the job keeps the model the prediction really has.
+            # and the imagery lag of then; the job keeps what the prediction really
+            # has, as far as OlmoEarth reports it.
             model_id = str(getattr(prediction, "model_id", None) or model_id)
+            sent_for = getattr(prediction, "start_time", None)
+            if isinstance(sent_for, str) and sent_for:
+                try:
+                    # In the form the computed ones have, whatever OlmoEarth's is.
+                    reference = (
+                        datetime.fromisoformat(sent_for.replace("Z", "+00:00"))
+                        .astimezone(timezone.utc)
+                        .isoformat()
+                    )
+                except ValueError:
+                    # Still the date it was sent with, in OlmoEarth's own form.
+                    reference = sent_for
         if not recovered:
+            lookahead_check = await self._require_past_imagery(slot, model_id)
             prediction = await self.api.create_prediction(
                 {
                     "name": name,
@@ -288,7 +375,67 @@ class Monitor:
             self.state.next_slot += 1
         await self.save()
         key = "recovered_prediction_id" if recovered else "submitted_prediction_id"
-        return {key: prediction.id, "reference_date": reference, "model_id": model_id}
+        result = {
+            key: prediction.id,
+            "prediction_name": name,
+            "reference_date": reference,
+            "model_id": model_id,
+            "olmoearth_project_url": self._project_url(),
+        }
+        if lookahead_check:
+            result["lookahead_check"] = lookahead_check
+        return result
+
+    def _project_url(self, project_id=None) -> str:
+        """The project's page in OlmoEarth Studio, where its predictions are listed."""
+        return f"{self.api.base_url}/projects/{project_id or self.config.project_id}"
+
+    async def status(self) -> dict:
+        """What OlmoEarth says about the latest prediction, without changing anything:
+        the ledger is read as saved, nothing is collected, sent or written."""
+        raw = await self.store.get_state(self.integration_id, STATE_ACTION)
+        state = MonitorState.parse_obj(raw) if raw else None
+        # The link follows the project the saved predictions belong to, which a
+        # changed setting no longer names.
+        project_url = self._project_url(state and state.identity.get("project_id"))
+        if state is None or not state.jobs:
+            return {"status": "no_prediction_submitted", "olmoearth_project_url": project_url}
+        job = next(
+            (j for j in state.jobs if j.status in ACTIVE_JOB_STATUSES), state.jobs[-1]
+        )
+        try:
+            prediction = await self.api.get_prediction(job.prediction_id)
+            olmoearth_status, detail = prediction.status, prediction.error_message
+        except IntegrationBadResponseError as exc:
+            if exc.status_code != 404:
+                raise
+            olmoearth_status, detail = "not_found", "The prediction no longer exists in OlmoEarth."
+        waited = self.now - job.submitted_at
+        in_flight = job.status in ACTIVE_JOB_STATUSES
+        if not in_flight:
+            next_step = "Nothing is in flight. Submit LCC Predictions sends the next one when it is due."
+        elif olmoearth_status == "completed":
+            next_step = "The result is ready. The next Collect LCC Events run reads it and sends the events."
+        elif olmoearth_status in ("failed", "cancelled", "not_found"):
+            next_step = "The next Collect LCC Events run marks this prediction as stopped."
+        else:
+            next_step = (
+                "OlmoEarth is still working. Collect LCC Events checks again on its next run "
+                f"and gives up {MAX_PREDICTION_WAIT.days} days after the submission."
+            )
+        return {
+            "prediction_id": job.prediction_id,
+            "prediction_name": job.name,
+            "model_id": job.model_id or state.model_id or state.identity.get("model_id"),
+            "submitted_at": job.submitted_at.isoformat(),
+            "hours_since_submission": round(waited.total_seconds() / 3600, 1),
+            "olmoearth_status": olmoearth_status,
+            "olmoearth_message": detail,
+            "monitor_status": job.status.value,
+            "in_flight": in_flight,
+            "next_step": next_step,
+            "olmoearth_project_url": project_url,
+        }
 
     async def _find_prediction(self, name: str, project_id: str) -> Optional[Prediction]:
         """The prediction with this name, whatever model it was sent with: the name
@@ -583,6 +730,7 @@ class Monitor:
         """Advance the active job from its prediction; True once it has a result to page."""
         try:
             prediction = await self.api.get_prediction(job.prediction_id)
+            self.olmoearth_status = prediction.status
         except IntegrationBadResponseError as exc:
             if exc.status_code == 404:
                 await self._fail_job(
@@ -731,6 +879,7 @@ class Monitor:
 
     async def collect(self) -> dict:
         self.rejected = 0
+        self.olmoearth_status = None
         await self.load()
         pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
@@ -759,6 +908,9 @@ class Monitor:
                 "prediction_id": worked_on.prediction_id,
                 "model_id": worked_on.model_id,
                 "status": worked_on.status.value,
+                # What OlmoEarth said when this run asked; empty if it did not ask.
+                "olmoearth_status": self.olmoearth_status,
+                "olmoearth_project_url": self._project_url(),
                 "offset": worked_on.offset,
                 "events_rejected_total": len(worked_on.set_aside),
                 "error": worked_on.error,

@@ -14,6 +14,7 @@ from app.services.utils import find_config_for_action
 from . import client
 from .configurations import (
     AuthenticateConfig,
+    CheckPredictionStatusConfig,
     CreateEventTypeConfig,
     ListModelsConfig,
     ListProjectsConfig,
@@ -136,6 +137,28 @@ async def action_submit_predictions(
 @activity_logger()
 async def action_pull_events(integration, action_config: PullEventsConfig) -> dict:
     return await run_monitor(integration, action_config, Monitor.collect)
+
+
+@action_title("Check Prediction Status")
+@activity_logger()
+async def action_check_prediction_status(
+    integration, action_config: CheckPredictionStatusConfig
+) -> dict:
+    """Report how the latest prediction is doing in OlmoEarth.
+
+    Reads only, so it takes no run lock and is safe while another action runs.
+    """
+    integration_id = str(integration.id)
+    async with client_for(integration) as api:
+        monitor = Monitor(
+            integration_id,
+            get_monitor_config(integration),
+            api,
+            state_manager,
+            GundiEventSender(integration_id),
+            datetime.now(timezone.utc),
+        )
+        return await monitor.status()
 
 
 @action_title("Create EarthRanger Event Type")

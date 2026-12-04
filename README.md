@@ -52,6 +52,7 @@ Neither IDs nor the OlmoEarth environment are hardcoded in the connector.
 | `auth` | on demand | Verify token using authenticated prediction search. |
 | `submit_predictions` | every four hours, opt-in | Submit one due schedule slot if no job is in flight. |
 | `pull_events` | every four hours, at :15 | Poll the active job, filter features, and deliver events. |
+| `check_prediction_status` | on demand | Ask OlmoEarth how the latest prediction is doing. Changes nothing. |
 | `list_projects` | reference lookup | Project dropdown: projects the API token can access. |
 | `list_models` | reference lookup | Model dropdown: finished fine-tuned models in a project. |
 
@@ -61,15 +62,49 @@ Submission calls `POST /api/v1/predictions`, saves its ID, and collection polls
 The area and selected post-change labels filter features. Opening EarthRanger does not
 trigger inference: it displays events delivered through Gundi.
 
-The model reference time is the schedule slot minus 14 days (`IMAGERY_LAG_DAYS` in
-`monitor.py`; verify for the chosen model). Start and end are both that reference time. The model's
-own configuration determines its imagery lookbehind. Frequency does not set that
+The model reference time is the schedule slot minus the **Imagery lag (days)** setting
+(14 by default). Start and end are both that reference time. The model's own configuration
+determines which imagery it needs around that time. A model that only looks back works
+with 14 days. A model that also needs imagery after the reference date needs a lag longer
+than that later period. The lag applies to predictions submitted after it is changed.
+
+Before it sends a prediction, Submit LCC Predictions reads the model from OlmoEarth. When
+the model says how many months of imagery it needs after the reference date
+(`wizard_answers.lookahead_duration`, present on models built with Studio's fine-tuning
+wizard) and that period would end in the future, the action fails with the lag to set and
+submits nothing. The same prediction date is tried again on the next run. The lag it names,
+31 days for each month plus one, is long enough for every prediction date.
+
+The result of a submission says how the check went (`lookahead_check`): `passed`,
+`not_stated`, `unreadable` when the model states something that is not a usable number of
+months, or `skipped` when the model could not be read. Only `passed` means the model was
+checked. A model that does
+not say is not checked: with too short a lag OlmoEarth stops its prediction with
+"observation window extends to ..., which is in the future", shown as a warning in the
+Collect LCC Events activity log. That the period is counted in months was read off one
+refused prediction; OlmoEarth does not document the unit.
+
+Frequency does not set that
 lookbehind or imply event-date precision. Annual sampling is not a promise of exhaustive
 annual coverage. Missed slots catch up oldest first, with at most one job in flight.
 
 **Extra prediction on** sends one prediction on that date (or as soon as it is due),
 on top of the schedule and without moving it. Set it to today to send one now; each date
 runs once, so saving the form again does not resend it.
+
+## Watching a prediction
+
+Collection looks at the prediction only when **Collect LCC Events** runs, every four hours.
+In between:
+
+- **Check Prediction Status** asks OlmoEarth about the prediction in flight (or the latest
+  one, when none is) and reports OlmoEarth's own status and message, how long ago it was
+  submitted, the monitor's status for it, and what happens next. It reads only: nothing is
+  collected, sent or saved, so it can be run at any time, also while another action runs.
+- The result of **Submit LCC Predictions** carries the prediction's ID and name and
+  `olmoearth_project_url`, the project's page in OlmoEarth Studio.
+- The `job` in the result of **Collect LCC Events** carries `olmoearth_status`, what
+  OlmoEarth said when that run asked, and the same link.
 
 ## Dates and repeated detections
 
@@ -98,8 +133,8 @@ runs once, so saving the form again does not resend it.
   - To run the new model before the next scheduled date, set **Extra prediction on** to a
     date that has not been used for an extra prediction. It starts once the prediction in
     flight, if any, has finished or stopped.
-  - The imagery lag and the change date precision are set in code for the model in use
-    (`IMAGERY_LAG_DAYS`, `CHANGE_DATE_PRECISION`). Check them against the new model.
+  - Check **Imagery lag (days)** against the new model. The change date precision is set
+    in code (`CHANGE_DATE_PRECISION`).
   - A release from before the model could change refuses state saved by this one, so a
     rollback needs the saved model put back in the monitor state's identity.
 
