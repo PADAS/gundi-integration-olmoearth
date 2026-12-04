@@ -1,8 +1,8 @@
 """Key detections to a site and build the Gundi event payloads EarthRanger receives.
 
-Every detection becomes an event. Each one carries a ``site_id`` (the geohash
-cell containing the polygon) and is marked as a new site, a new change type at a
-known site, or a site seen before, so repeats stay visible but recognizable.
+Each event carries a ``site_id`` (the geohash cell containing the polygon). One
+change type at one site is one event: a later run's detection of it becomes an
+update to that event (``event_update``), not a new one.
 
 The payload is the contract with EarthRanger: every kind of monitor builds its
 events here, so they cannot drift apart.
@@ -10,7 +10,7 @@ events here, so they cannot drift apart.
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
-from typing import Optional
+from typing import Iterable, Optional
 from uuid import NAMESPACE_URL, uuid5
 
 from .detection import (
@@ -20,7 +20,7 @@ from .detection import (
     parse_change_date,
 )
 from .geometry import polygon_shape
-from .ledger import NEW_CHANGE_TYPE, NEW_SITE, SEEN_BEFORE, SiteRecord, observe
+from .ledger import CREATE, UPDATE, AlertRecord, EventUpdate, alert_key, route
 
 # site_id is "gh7:" plus the 7-character geohash (a cell about 150 m across) of a
 # point inside the polygon. A site that drifts or grows across a cell edge gets a
@@ -38,7 +38,6 @@ CHANGE_DATE_PRECISION = "month"
 FORM_START_TIME = "oe_start_time"
 FORM_END_TIME = "oe_end_time"
 FORM_FIELDS = {
-    "change_outcome": "post_change",
     "class_id": "oe_class_id",
     "area_sq_km": "oe_area_sq_km",
     "oe_created_at": "oe_created_at",
@@ -57,7 +56,7 @@ class EventContext:
     now: datetime
     event_type: str
     model_id: str
-    # Repeats are counted per run: a prediction for a tasked monitor.
+    # The run the detections came from: a prediction for a tasked monitor.
     run_id: str
     # The result the detections were read from; with the detection ID, it makes
     # each event's external ID.
@@ -108,13 +107,10 @@ def event_id(integration_id: str, result_id: str, detection_id: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"{integration_id}:{result_id}:{detection_id}"))
 
 
-def build_event(
-    detection: Detection, context: EventContext, sites: dict[str, SiteRecord]
-) -> dict:
-    """Build the Gundi event for one monitored detection and record its site.
+def build_event(detection: Detection, context: EventContext) -> dict:
+    """Build the Gundi event for one monitored detection.
 
-    Mutates only ``sites``, the caller's working copy of the site records; performs
-    no persistence or network operations.
+    Performs no persistence or network operations.
     """
     try:
         geom = polygon_shape(detection.geometry)
@@ -124,14 +120,6 @@ def build_event(
         ) from exc
     point = geom.representative_point()
     site = f"gh{SITE_PRECISION}:{geohash(point.y, point.x, SITE_PRECISION)}"
-    change_type = detection.change_type
-    kind, record = observe(sites, site, change_type, context.run_id, context.now)
-    label = change_type.replace("_", " ")
-    title = {
-        NEW_SITE: f"OlmoEarth: {label} (new site)",
-        NEW_CHANGE_TYPE: f"OlmoEarth: {label} (new change at known site)",
-        SEEN_BEFORE: f"OlmoEarth: {label} (seen before, {record.predictions} predictions)",
-    }[kind]
     props = detection.model_properties()
     props.update(
         {
@@ -143,12 +131,14 @@ def build_event(
             "feature_id": detection.id,
             "model_id": context.model_id,
             "first_discovered_at": context.now.isoformat(),
+            "last_seen_at": context.now.isoformat(),
             "estimated_change_date": detection.changed_on.isoformat(),
             "change_date_precision": CHANGE_DATE_PRECISION,
             "prediction_reference_time": context.reference_time,
             "site_id": site,
-            "detection_kind": kind,
             **form_fields(detection),
+            # The form's change outcome; with site_id, also the event's alert key.
+            "change_outcome": detection.change_type,
         }
     )
     if context.viewer_url:
@@ -156,7 +146,7 @@ def build_event(
             f"{context.viewer_url}#13.95/{point.y:.6f}/{point.x:.6f}"
         )
     return {
-        "title": title,
+        "title": f"OlmoEarth: {detection.change_type.replace('_', ' ')}",
         "event_type": context.event_type,
         "source": f"olmoearth-monitor:{context.integration_id}",
         "recorded_at": _utc_midnight(detection.changed_on),
@@ -165,3 +155,50 @@ def build_event(
         "geometry": {"type": "Feature", "geometry": detection.geometry, "properties": {}},
         "event_details": props,
     }
+
+
+def event_alert_key(event: dict) -> Optional[str]:
+    """The alert key (site and change type) of an event build_event made, or None
+    for an event without one."""
+    details = event.get("event_details", {})
+    site, change_type = details.get("site_id"), details.get("change_outcome")
+    return alert_key(site, change_type) if site and change_type else None
+
+
+def event_update(event: dict, alert: AlertRecord) -> dict:
+    """The changes that refresh an earlier run's event with this newer detection.
+
+    Gundi updates an event's details; the polygon, title and date stay as the
+    first detection set them. The update carries the whole details dict, with the
+    first detection's ID and discovery time, so it is right whether the destination
+    merges details or replaces them.
+    """
+    details = dict(event["event_details"])
+    details["first_discovered_at"] = alert.first_sent_at.isoformat()
+    details["external_event_id"] = alert.external_event_id
+    # Clear an earlier run's link rather than leave it pointing at its prediction.
+    details.setdefault("prediction_viewer_url", None)
+    return {"event_details": details}
+
+
+def plan_events(
+    detections: Iterable[Detection], context: EventContext, alerts: dict[str, AlertRecord]
+) -> tuple[list[dict], list[EventUpdate]]:
+    """New events and updates for a batch of detections, one per change per run.
+
+    Records the decisions in ``alerts``, the caller's working copy.
+    """
+    events, updates = [], []
+    for detection in detections:
+        event = build_event(detection, context)
+        details = event["event_details"]
+        key = alert_key(details["site_id"], detection.change_type)
+        action = route(alerts, key, context.run_id, context.now, details["external_event_id"])
+        if action == CREATE:
+            events.append(event)
+        elif action == UPDATE:
+            alert = alerts[key]
+            updates.append(
+                EventUpdate(event_id=alert.gundi_event_id, changes=event_update(event, alert))
+            )
+    return events, updates

@@ -11,6 +11,7 @@ import httpx
 import pydantic
 import stamina
 
+from app.olmoearth.detection import model_properties
 from app.services.errors import (
     IntegrationAuthError,
     IntegrationBadResponseError,
@@ -166,11 +167,7 @@ class FeatureProperties(pydantic.BaseModel):
 
     def model_properties(self) -> Dict[str, Any]:
         """Everything the model put on the feature, without the ``oe_`` provenance fields."""
-        return {
-            name: value
-            for name, value in self.dict(exclude_none=True).items()
-            if not name.startswith("oe_")
-        }
+        return model_properties(self.dict(exclude_none=True))
 
 
 class Feature(pydantic.BaseModel):

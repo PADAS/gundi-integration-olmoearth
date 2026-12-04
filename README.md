@@ -29,8 +29,8 @@ Gundi runner credentials.
 2. Choose mining or other `post_change` labels in the multi-select, or enable **Select all
    change types**. The enum is the current LCC legend, excluding nodata and `none`; verify
    it against the selected registered model before using a different model version.
-3. Set the first prediction date and weekly/monthly/quarterly/annual frequency. Select a
-   recent start date unless you intentionally want historical catch-up. Monthly/yearly
+3. Set the first prediction date and a weekly or monthly frequency. Select a
+   recent start date unless you intentionally want historical catch-up. Monthly
    slots retain the original day, clamping to the month's last day as needed.
 4. Use a model configured to polygonize `post_change` with auxiliary properties and an
    actual ISO date field. Studio has no prediction-request vectorization flag. Raw
@@ -64,8 +64,8 @@ trigger inference: it displays events delivered through Gundi.
 The model reference time is the schedule slot minus 14 days (`IMAGERY_LAG_DAYS` in
 `tasked_monitor.py`; verify for the chosen model). Start and end are both that reference time. The model's
 own configuration determines its imagery lookbehind. Frequency does not set that
-lookbehind or imply event-date precision. Annual sampling is not a promise of exhaustive
-annual coverage. Missed slots catch up oldest first, with at most one job in flight.
+lookbehind or imply event-date precision. Missed slots catch up oldest first, with at
+most one job in flight.
 
 **Extra prediction on** sends one prediction on that date (or as soon as it is due),
 on top of the schedule and without moving it. Set it to today to send one now; each date
@@ -95,26 +95,30 @@ Every new event gets a deterministic `event_details.external_event_id`. Gundi's 
 `source` identifies the monitor, **not** a per-event idempotency key. See the
 [Gundi API guide](https://support.earthranger.com/en_US/become-a-data-provider/gundi-api).
 
-Every monitored detection is sent as an event; nothing is suppressed. Each one carries a
-`site_id`, `gh7:` plus the 7-character geohash (a cell about 150 m across) of a point inside
-its polygon, and is marked by how it relates to earlier predictions:
+Each change gets one EarthRanger event. A change is one `post_change` type at one site,
+where `site_id` is `gh7:` plus the 7-character geohash (a cell about 150 m across) of a point
+inside the polygon. Every prediction looks back years, so later predictions find the same
+change again; each one replaces what the event says rather than adding an event:
 
-| `detection_kind` | When | Title |
+| Detection | What is sent | Title |
 | --- | --- | --- |
-| `new_site` | No earlier prediction reported this site | `OlmoEarth: mining (new site)` |
-| `new_change_type` | The site is known, but not with this change type | `OlmoEarth: new road (new change at known site)` |
-| `seen_before` | The site was reported with this change type before | `OlmoEarth: mining (seen before, 3 predictions)` |
+| A change no earlier prediction reported | A new event | `OlmoEarth: mining` |
+| A change an earlier prediction reported | An update to that event's `event_details` (Gundi PATCH by the event's Gundi ID) | unchanged |
+| More polygons of a change already handled in this prediction | Nothing | |
 
-EarthRanger has no filtering for these today, so the title carries the marker. The event
-details carry only `site_id` and `detection_kind`, so a future OlmoEarth site ID can replace
-`site_id` without changing anything else; first-seen dates and counts stay in the ledger.
-Detections from the same prediction never count as repeats of each other, and each
-collection run reports `detections_by_kind`. Gundi's v2 event schema has no priority
-field, so repeats cannot be colored lower.
+An update refreshes the change window, form fields, prediction IDs, viewer link and
+`last_seen_at`. It sends the whole details dict, with `external_event_id` and
+`first_discovered_at` from the first detection, so it is correct whether the destination
+merges or replaces details. Gundi updates event details only, so the polygon, title and
+event date stay as first sent. Updates are silent: they do not reopen an event a ranger
+resolved. When one prediction splits a change into several polygons in one cell, the event
+shows the first polygon only. An update that fails three runs in a row is dropped with a portal warning, and
+the event keeps its earlier details. Each collection run reports `events_sent`,
+`events_updated` and `known_changes`.
 
 `site_id` is a stand-in until OlmoEarth assigns its own site or change-track IDs. A site
 that drifts or grows across a cell edge gets a second ID and is reported as new, and two
-unrelated changes in one cell share an ID. Nothing PATCHes a delivered EarthRanger event.
+unrelated changes in one cell share an ID.
 Antimeridian-spanning AOIs are rejected. Geometry is selected by intersection, not clipped
 to the AOI.
 
@@ -122,10 +126,11 @@ to the AOI.
 
 Each monitor's state is one Redis value, `integration_state.<integration>.lcc_monitor_v1.no-source`,
 written through `IntegrationStateManager.set_state`: the jobs and their per-result offsets,
-the schedule position, one small record per known site (first seen, change types, number of
-predictions), and the delivery outbox. Because it is one value, every save is atomic.
-Configure durable Redis persistence/backups before a real deployment: losing it means every
-site is reported as new again.
+the schedule position, one small record per alerted change (its Gundi event ID and the last
+prediction that sent it), and the delivery outbox. Because it is one value, every save is
+atomic. Configure durable Redis persistence/backups before a real deployment: losing it
+means every change is sent as a new event again. State saved before alerts existed keeps
+its sites' changes as alerted, without event IDs, so those events are not updated.
 
 There is no prediction-creation or feature-time watermark: late-completing jobs remain
 tracked. A run lock (the template's `set_if_absent`, expiring a few minutes after the

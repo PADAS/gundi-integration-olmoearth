@@ -5,9 +5,9 @@ from datetime import date, datetime
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, root_validator
 
-from app.olmoearth.ledger import Outbox, SiteRecord, ThumbnailDelivery
+from app.olmoearth.ledger import AlertRecord, Outbox, ThumbnailDelivery, alert_key
 
 from .configurations import PullEventsConfig
 
@@ -57,9 +57,27 @@ class MonitorState(BaseModel):
     schedule: Optional[dict] = None
     next_slot: int = 0
     jobs: list[Job] = Field(default_factory=list)
-    sites: dict[str, SiteRecord] = Field(default_factory=dict)
+    # Alerted changes by alert_key (site and change type).
+    alerts: dict[str, AlertRecord] = Field(default_factory=dict)
     outbox: Optional[Outbox] = None
     thumbnails: list[ThumbnailDelivery] = Field(default_factory=list)
+
+    @root_validator(pre=True)
+    def _alerts_from_site_records(cls, values):
+        """State saved before alerts kept one record per site, listing its change
+        types. Those changes stay alerted; their event IDs were never kept, so later
+        runs leave those events as they are."""
+        sites = values.pop("sites", None)
+        if sites and not values.get("alerts"):
+            values["alerts"] = {
+                alert_key(site, change_type): {
+                    "first_sent_at": record["first_seen_at"],
+                    "last_run_id": record["last_prediction_id"],
+                }
+                for site, record in sites.items()
+                for change_type in record.get("change_types", {})
+            }
+        return values
 
 
 IDENTITY_FIELDS = {"project_id", "model_id"}

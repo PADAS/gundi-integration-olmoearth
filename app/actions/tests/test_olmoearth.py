@@ -12,6 +12,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
+from shapely.geometry import shape
 
 from app.actions import handlers
 from app.actions.configurations import (
@@ -200,9 +201,18 @@ def test_calendar_schedule_keeps_anchor_after_short_month(config):
     config.schedule_start = dt.date(2024, 1, 31)
     assert schedule_slot(config, 1) == dt.date(2024, 2, 29)
     assert schedule_slot(config, 2) == dt.date(2024, 3, 31)
-    config.cadence = Cadence.ANNUAL
-    config.schedule_start = dt.date(2024, 2, 29)
-    assert schedule_slot(config, 1) == dt.date(2025, 2, 28)
+    config.schedule_start = dt.date(2024, 12, 31)
+    assert schedule_slot(config, 2) == dt.date(2025, 2, 28)
+
+
+def test_only_weekly_and_monthly_frequencies(config):
+    assert [cadence.value for cadence in Cadence] == ["weekly", "monthly"]
+    with pytest.raises(ValidationError):
+        PullEventsConfig.parse_obj({**config.dict(), "cadence": "daily"})
+    # Monitors saved with a removed frequency keep running monthly.
+    for retired in ("quarterly", "annual"):
+        saved = PullEventsConfig.parse_obj({**config.dict(), "cadence": retired})
+        assert saved.cadence == Cadence.MONTHLY
 
 
 def test_feature_filter_uses_post_change_and_not_a_moving_date_cursor(config):
@@ -379,62 +389,157 @@ async def run_second_prediction(monitor, config, api, features):
     return await monitor.collect()
 
 
+ELSEWHERE = {
+    "type": "Polygon",
+    "coordinates": [[[20, 20], [20.01, 20], [20.01, 20.01], [20, 20.01], [20, 20]]],
+}
+
+
 @pytest.mark.asyncio
-async def test_repeat_detection_is_sent_and_marked_seen_before(config, api, store):
+async def test_repeat_detection_updates_the_first_event(config, api, store):
     monitor = await seed(config, api, store)
+    monitor.sender.update = AsyncMock()
     api.search_features.return_value = page([feature()])
+    monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
     first = await monitor.collect()
-    assert first["detections_by_kind"] == {"new_site": 1}
+    assert first["events_sent"] == 1
+    first_external_id = monitor.sender.send.call_args.args[0][0]["event_details"][
+        "external_event_id"
+    ]
+    (alert,) = store.value["alerts"].values()
+    assert alert["gundi_event_id"] == "gundi-event-1"
+    assert alert["external_event_id"] == first_external_id
+
+    monitor.sender.send.reset_mock()
     result = await run_second_prediction(
         monitor, config, api, [feature("different-feature-id", changed="2026-09-12")]
     )
-    assert result["events_sent"] == 1
-    assert result["detections_by_kind"] == {"seen_before": 1}
-    event = monitor.sender.send.call_args.args[0][0]
-    assert event["title"] == "OlmoEarth: mining (seen before, 2 predictions)"
-    assert event["event_details"]["detection_kind"] == "seen_before"
-    assert event["event_details"]["site_id"].startswith("gh7:")
-    (site,) = store.value["sites"].values()
-    assert site["predictions"] == 2
-    assert site["first_seen_at"] == NOW
+    monitor.sender.send.assert_not_called()
+    assert result["events_sent"] == 0
+    assert result["events_updated"] == 1
+    event_id, changes = monitor.sender.update.call_args.args
+    assert event_id == "gundi-event-1"
+    details = changes["event_details"]
+    assert details["prediction_id"] == "p2"
+    assert details["oe_start_time"].startswith("2026-09-12")
+    assert details["external_event_id"] == first_external_id
+    assert details["first_discovered_at"] == NOW.isoformat()
+    (alert,) = store.value["alerts"].values()
+    assert alert["last_run_id"] == "p2"
+    assert store.value["outbox"] is None
 
 
 @pytest.mark.asyncio
-async def test_new_change_type_at_known_site_is_marked(config, api, store):
+async def test_new_change_type_at_known_site_is_a_new_event(config, api, store):
     config = PullEventsConfig.parse_obj(
         {**config.dict(), "post_change_types": ["mining", "new_road"]}
     )
     monitor = await seed(config, api, store)
     api.search_features.return_value = page([feature()])
     await monitor.collect()
-    await run_second_prediction(monitor, config, api, [feature("road", change_type="new_road")])
+    result = await run_second_prediction(
+        monitor, config, api, [feature("road", change_type="new_road")]
+    )
+    assert result["events_sent"] == 1
     event = monitor.sender.send.call_args.args[0][0]
-    assert event["title"] == "OlmoEarth: new road (new change at known site)"
-    (site,) = store.value["sites"].values()
-    assert sorted(site["change_types"]) == ["mining", "new_road"]
+    assert event["title"] == "OlmoEarth: new road"
+    assert sorted(key.split(":")[-1] for key in store.value["alerts"]) == [
+        "mining",
+        "new_road",
+    ]
 
 
 @pytest.mark.asyncio
-async def test_detections_in_one_prediction_never_count_as_repeats(config, api, store):
+async def test_one_change_split_into_polygons_is_one_event(config, api, store):
     monitor = await seed(config, api, store)
     api.search_features.return_value = page([feature("part-a"), feature("part-b")])
     result = await monitor.collect()
-    assert result["detections_by_kind"] == {"new_site": 2}
-    (site,) = store.value["sites"].values()
-    assert site["predictions"] == 1
+    assert result["events_sent"] == 1
+    assert result["known_changes"] == 1
 
 
 @pytest.mark.asyncio
-async def test_distant_detection_is_a_different_site(config, api, store):
+async def test_distant_detection_is_a_different_change(config, api, store):
     monitor = await seed(config, api, store)
-    elsewhere = {
-        "type": "Polygon",
-        "coordinates": [[[20, 20], [20.01, 20], [20.01, 20.01], [20, 20.01], [20, 20]]],
-    }
-    api.search_features.return_value = page([feature(), feature("far", geometry=elsewhere)])
+    api.search_features.return_value = page([feature(), feature("far", geometry=ELSEWHERE)])
     result = await monitor.collect()
-    assert result["detections_by_kind"] == {"new_site": 2}
-    assert result["known_sites"] == 2
+    assert result["events_sent"] == 2
+    assert result["known_changes"] == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_update_is_retried_then_dropped(config, api, store, activity_log):
+    monitor = await seed(config, api, store)
+    monitor.sender.update = AsyncMock(side_effect=httpx.ConnectError("down"))
+    api.search_features.return_value = page([feature()])
+    monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
+    await monitor.collect()
+    monitor.state.jobs.append(
+        pending_job(config, "p2", name="second", reference_time="2026-10-08T00:00:00Z")
+    )
+    await monitor.save()
+    api.get_prediction.return_value = prediction("p2", result_id="r2")
+    for _ in range(monitor_module.UPDATE_ATTEMPTS - 1):
+        with pytest.raises(httpx.ConnectError):
+            await monitor.collect()
+        assert store.value["outbox"]["updates"]
+        assert store.value["jobs"][1]["offset"] == 0
+    result = await monitor.collect()
+    assert result["events_updated"] == 0
+    assert store.value["outbox"] is None
+    assert store.value["jobs"][1]["status"] == "complete"
+    assert "keeps its earlier details" in activity_log.call_args.args[2]
+
+
+@pytest.mark.asyncio
+async def test_new_events_are_not_resent_when_an_update_fails(config, api, store):
+    config = PullEventsConfig.parse_obj(
+        {**config.dict(), "post_change_types": ["mining", "new_road"]}
+    )
+    monitor = await seed(config, api, store)
+    monitor.sender.update = AsyncMock(side_effect=[httpx.ConnectError("down"), {}])
+    api.search_features.return_value = page([feature()])
+    monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
+    await monitor.collect()
+    monitor.sender.send.reset_mock()
+    monitor.sender.send.return_value = [{"object_id": "gundi-event-2"}]
+    with pytest.raises(httpx.ConnectError):
+        await run_second_prediction(
+            monitor, config, api, [feature(), feature("road", change_type="new_road")]
+        )
+    monitor.sender.send.assert_awaited_once()
+    result = await monitor.collect()
+    monitor.sender.send.assert_awaited_once()
+    assert result["events_updated"] == 1
+    assert {a["gundi_event_id"] for a in store.value["alerts"].values()} == {
+        "gundi-event-1",
+        "gundi-event-2",
+    }
+
+
+@pytest.mark.asyncio
+async def test_state_saved_with_site_records_keeps_those_changes_alerted(
+    config, api, store
+):
+    await seed(config, api, store)
+    point = shape(AREA).representative_point()
+    site = f"gh7:{geohash(point.y, point.x, 7)}"
+    store.value["sites"] = {
+        site: {
+            "first_seen_at": NOW,
+            "last_prediction_id": "old-prediction",
+            "change_types": {"mining": "old-prediction"},
+            "predictions": 3,
+        }
+    }
+    store.value.pop("alerts", None)
+    monitor = make_monitor(config, api, store)
+    api.search_features.return_value = page([feature()])
+    result = await monitor.collect()
+    # The change was alerted before, without a known event ID: nothing is resent.
+    assert result["events_sent"] == 0
+    assert list(store.value["alerts"]) == [f"{site}:mining"]
+    assert "sites" not in store.value
 
 
 def test_site_id_is_a_standard_geohash():
@@ -679,7 +784,7 @@ async def test_environment_change_cannot_reuse_saved_jobs(config, api, store):
 @pytest.mark.asyncio
 async def test_unacknowledged_batch_stays_in_outbox(config, api, store):
     monitor = await seed(config, api, store)
-    api.search_features.return_value = page([feature("f1"), feature("f2")])
+    api.search_features.return_value = page([feature("f1"), feature("f2", geometry=ELSEWHERE)])
     monitor.sender.send.side_effect = IntegrationBadResponseError("not acknowledged")
     with pytest.raises(IntegrationBadResponseError):
         await monitor.collect()
@@ -718,7 +823,7 @@ async def test_stopped_job_does_not_block_next_submission(config, api, store, st
 
 
 @pytest.mark.asyncio
-async def test_undelivered_page_is_kept_with_its_sites_for_resend(config, api, store):
+async def test_undelivered_page_is_kept_with_its_alerts_for_resend(config, api, store):
     monitor = await seed(config, api, store)
     api.search_features.return_value = page([feature()])
     monitor.sender.send.side_effect = IntegrationConnectionError("portal down")
@@ -726,12 +831,11 @@ async def test_undelivered_page_is_kept_with_its_sites_for_resend(config, api, s
         await monitor.collect()
     assert store.value["outbox"] is not None
     assert store.value["jobs"][0]["offset"] == 0
-    assert len(store.value["sites"]) == 1
+    assert len(store.value["alerts"]) == 1
     monitor.sender.send.side_effect = None
     result = await monitor.collect()
     assert result["events_sent"] == 1
-    assert result["detections_by_kind"] == {"new_site": 1}
-    assert monitor.sender.send.call_args.args[0][0]["event_details"]["detection_kind"] == "new_site"
+    assert monitor.sender.send.call_args.args[0][0]["title"] == "OlmoEarth: mining"
 
 
 @pytest.mark.asyncio
@@ -746,8 +850,8 @@ async def test_accepted_page_commits_its_events(config, api, store):
     monitor = await seed(config, api, store)
     api.search_features.return_value = page([feature()])
     result = await monitor.collect()
-    assert len(store.value["sites"]) == 1
-    assert result["known_sites"] == 1
+    assert len(store.value["alerts"]) == 1
+    assert result["known_changes"] == 1
     assert store.value["outbox"] is None
 
 
@@ -771,18 +875,56 @@ async def redis_state_manager():
 
 
 @pytest.mark.asyncio
-async def test_monitor_site_tracking_on_redis(config, api, redis_state_manager):
+async def test_monitor_alert_tracking_on_redis(config, api, redis_state_manager):
     monitor = await seed(config, api, redis_state_manager)
+    monitor.sender.update = AsyncMock()
+    monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
     api.search_features.return_value = page([feature()])
     assert (await monitor.collect())["events_sent"] == 1
     result = await run_second_prediction(
         monitor, config, api, [feature("again", changed="2026-09-12")]
     )
-    assert result["detections_by_kind"] == {"seen_before": 1}
+    assert result["events_updated"] == 1
     ledger = await redis_state_manager.get_state("integration-1", STATE_ACTION)
-    (site,) = ledger["sites"].values()
-    assert site["predictions"] == 2
+    (alert,) = ledger["alerts"].values()
+    assert alert["gundi_event_id"] == "gundi-event-1"
+    assert alert["last_run_id"] == "p2"
     assert ledger["outbox"] is None
+
+
+@pytest.mark.asyncio
+async def test_page_saved_before_alerts_records_its_event_ids(config, api, store):
+    """An outbox saved by the previous version still gets its events' Gundi IDs."""
+    monitor = await seed(config, api, store)
+    monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
+    api.search_features.return_value = page([feature()])
+    monitor.sender.send.side_effect = IntegrationConnectionError("portal down")
+    with pytest.raises(IntegrationConnectionError):
+        await monitor.collect()
+    store.value["outbox"]["keys"] = []  # the old shape carried no keys
+    monitor.sender.send.side_effect = None
+    await monitor.collect()
+    (alert,) = store.value["alerts"].values()
+    assert alert["gundi_event_id"] == "gundi-event-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [{"id": "e1"}, [{"id": "e1"}], None])
+async def test_event_sender_update_patches_once(mocker, response):
+    client_ = SimpleNamespace(update_event=AsyncMock(return_value=response))
+    mocker.patch("app.olmoearth.delivery.get_gundi_client", AsyncMock(return_value=client_))
+    await GundiEventSender("integration-1").update("e1", {"event_details": {"a": 1}})
+    client_.update_event.assert_awaited_once_with(
+        event_id="e1", data={"event_details": {"a": 1}}
+    )
+
+
+@pytest.mark.asyncio
+async def test_event_sender_update_rejects_reported_errors(mocker):
+    client_ = SimpleNamespace(update_event=AsyncMock(return_value={"errors": ["no"]}))
+    mocker.patch("app.olmoearth.delivery.get_gundi_client", AsyncMock(return_value=client_))
+    with pytest.raises(IntegrationBadResponseError):
+        await GundiEventSender("integration-1").update("e1", {})
 
 
 @pytest.mark.asyncio

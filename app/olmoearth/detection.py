@@ -41,12 +41,12 @@ class Detection:
     properties: dict
 
     def model_properties(self) -> dict:
-        """The model's own properties, without the ``oe_`` provenance fields."""
-        return {
-            name: value
-            for name, value in self.properties.items()
-            if not name.startswith("oe_")
-        }
+        return model_properties(self.properties)
+
+
+def model_properties(properties: dict) -> dict:
+    """The model's own properties, without OlmoEarth's ``oe_`` provenance fields."""
+    return {name: value for name, value in properties.items() if not name.startswith("oe_")}
 
 
 def parse_change_date(value) -> date:

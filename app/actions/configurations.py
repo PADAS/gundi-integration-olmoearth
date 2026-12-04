@@ -28,8 +28,6 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
 class Cadence(str, Enum):
     WEEKLY = "weekly"
     MONTHLY = "monthly"
-    QUARTERLY = "quarterly"
-    ANNUAL = "annual"
 
 
 class PostChange(str, Enum):
@@ -128,6 +126,11 @@ class PullEventsConfig(PullActionConfiguration):
     _valid_area = pydantic.validator("area_of_interest", allow_reuse=True)(
         polygon_geometry
     )
+
+    @pydantic.validator("cadence", pre=True)
+    def retired_cadence_is_monthly(cls, value):
+        # Monitors saved with a frequency since removed keep running monthly.
+        return Cadence.MONTHLY if value in ("quarterly", "annual") else value
 
     @pydantic.root_validator
     def require_selected_types(cls, values):

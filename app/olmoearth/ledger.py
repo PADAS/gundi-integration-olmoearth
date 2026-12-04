@@ -1,34 +1,47 @@
-"""The persisted records every monitor keeps: sites seen, the outbox, thumbnails."""
+"""The persisted records every monitor keeps: alerted changes, the outbox, thumbnails.
+
+Every run looks back years, so each run finds the same older changes again. A change
+(one change type at one site) gets one EarthRanger event: the first run to find it
+creates the event, and later runs update that event with their newer detection.
+"""
 
 from datetime import datetime
 from typing import Optional
 
 from pydantic import BaseModel, Field
 
-NEW_SITE = "new_site"
-NEW_CHANGE_TYPE = "new_change_type"
-SEEN_BEFORE = "seen_before"
+CREATE = "create"
+UPDATE = "update"
 
 
-class SiteRecord(BaseModel):
-    """What has been alerted at one site (a ``site_id`` cell) across runs.
+class AlertRecord(BaseModel):
+    """The EarthRanger event for one change type at one site (a ``site_id`` cell)."""
 
-    A run is one prediction for a tasked monitor. The field names are persisted, so
-    they keep the prediction wording.
-    """
+    first_sent_at: datetime
+    # The run that last created or updated the event; one event per change per run.
+    last_run_id: str
+    # Gundi's ID for the event, once Gundi acknowledged it. Without one the event
+    # cannot be updated, so later runs leave it as it is.
+    gundi_event_id: Optional[str] = None
+    # The first event's ID for its detection; every update sends it back unchanged.
+    external_event_id: Optional[str] = None
 
-    first_seen_at: datetime
-    last_prediction_id: str
-    # Each change type seen at the site, with the run that first reported it.
-    change_types: dict[str, str] = Field(default_factory=dict)
-    predictions: int = 1
+
+class EventUpdate(BaseModel):
+    """Changes for an event an earlier run created, sent once Gundi has its ID."""
+
+    event_id: str
+    changes: dict
+    attempts: int = 0
 
 
 class Outbox(BaseModel):
     """One page's delivery; the job's offset advances only once Gundi accepts it."""
 
     job_name: str
+    # New events; each one's event_details name its alert key (event_alert_key).
     events: list[dict]
+    updates: list[EventUpdate] = Field(default_factory=list)
     next_offset: int
     complete: bool
 
@@ -41,20 +54,29 @@ class ThumbnailDelivery(BaseModel):
     selection: Optional[dict] = None
 
 
-def observe(
-    sites: dict[str, SiteRecord], site: str, change_type: str, run_id: str, now: datetime
-) -> tuple[str, SiteRecord]:
-    """Record a detection at ``site``; return how it relates to earlier runs."""
-    record = sites.get(site)
+def alert_key(site: str, change_type: str) -> str:
+    return f"{site}:{change_type}"
+
+
+def route(
+    alerts: dict[str, AlertRecord],
+    key: str,
+    run_id: str,
+    now: datetime,
+    external_event_id: str,
+) -> Optional[str]:
+    """CREATE for a change never alerted, UPDATE to refresh an earlier run's event,
+    or None to send nothing. Records the decision in ``alerts``; a created record
+    keeps ``external_event_id``, the new event's ID."""
+    record = alerts.get(key)
     if record is None:
-        record = sites[site] = SiteRecord(first_seen_at=now, last_prediction_id=run_id)
-    # Count runs, not detections: one run may split a site in several.
-    elif record.last_prediction_id != run_id:
-        record.last_prediction_id = run_id
-        record.predictions += 1
-    record.change_types.setdefault(change_type, run_id)
-    if record.predictions == 1:
-        return NEW_SITE, record
-    if record.change_types[change_type] == run_id:
-        return NEW_CHANGE_TYPE, record
-    return SEEN_BEFORE, record
+        alerts[key] = AlertRecord(
+            first_sent_at=now, last_run_id=run_id, external_event_id=external_event_id
+        )
+        return CREATE
+    # This run already created or updated the event (one run may split a site into
+    # several polygons), or the event's ID is unknown.
+    if record.last_run_id == run_id or record.gundi_event_id is None:
+        return None
+    record.last_run_id = run_id
+    return UPDATE
