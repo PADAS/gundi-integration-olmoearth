@@ -110,6 +110,7 @@ def api():
     api.verify_token.return_value = 0
     api.create_prediction.return_value = prediction("p1", status="pending")
     api.get_prediction.return_value = prediction("p1")
+    api.get_model.return_value = client.Model(id=MODEL)
     api.search_predictions.return_value = client.PredictionSearchResponse(records=[])
     api.search_features.return_value = page([])
     return api
@@ -272,6 +273,180 @@ async def test_due_submission_is_saved_with_reference_date_and_no_vectorize_flag
     assert store.value["next_slot"] == 1
     await make_monitor(config, api, store).submit()
     api.create_prediction.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reference_date_follows_the_configured_imagery_lag(config, api, store):
+    config.imagery_lag_days = 125
+    result = await make_monitor(config, api, store).submit()
+    body = api.create_prediction.call_args.args[0]
+    feature_times = body["geojson"]["features"][0]["properties"]
+    assert body["start_time"] == body["end_time"] == "2026-06-20T00:00:00+00:00"
+    assert feature_times["start_time"] == feature_times["end_time"] == body["start_time"]
+    assert result["reference_date"] == body["start_time"]
+    assert store.value["jobs"][0]["reference_time"] == body["start_time"]
+
+
+@pytest.mark.parametrize("days", [-1, 731, "soon"])
+def test_imagery_lag_outside_its_range_is_refused(config, days):
+    with pytest.raises(ValidationError):
+        PullEventsConfig(**{**config.dict(), "imagery_lag_days": days})
+
+
+def lookahead_model(months):
+    return client.Model(id=MODEL, wizard_answers={"lookahead_duration": months})
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_looks_ahead_past_today_is_not_submitted(config, api, store):
+    # Slot 2026-10-23, lag 14: reference 2026-10-09, window to 2027-02-09.
+    api.get_model.return_value = lookahead_model(4)
+    with pytest.raises(IntegrationConfigurationError) as raised:
+        await make_monitor(config, api, store).submit()
+    message = str(raised.value)
+    assert "up to 2027-02-09" in message
+    assert "at least 125" in message
+    assert "Nothing was submitted" in message
+    api.get_model.assert_awaited_once_with(MODEL, attempts=1)
+    api.create_prediction.assert_not_called()
+    assert store.value == {}
+
+
+@pytest.mark.asyncio
+async def test_the_window_has_to_end_before_today(config, api, store):
+    api.get_model.return_value = lookahead_model(4)
+    # 2026-06-23 plus four months is the day of the run: refused.
+    config.imagery_lag_days = 122
+    with pytest.raises(IntegrationConfigurationError):
+        await make_monitor(config, api, store).submit()
+    config.imagery_lag_days = 123
+    result = await make_monitor(config, api, store).submit()
+    assert result["reference_date"] == "2026-06-22T00:00:00+00:00"
+    assert result["lookahead_check"] == "passed"
+    assert store.value["next_slot"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("months", [1, 4, 11, 23])
+async def test_the_lag_the_refusal_names_works_for_every_prediction_date(
+    config, api, store, months
+):
+    api.get_model.return_value = lookahead_model(months)
+    config.imagery_lag_days = 31 * months + 1
+    for offset in range(800):
+        day = dt.date(2026, 10, 23) + dt.timedelta(days=offset)
+        monitor = make_monitor(config, api, store, dt.datetime.combine(day, dt.time(), UTC))
+        assert await monitor._require_past_imagery(day, MODEL) == "passed"
+        # A missed date sent later, as in catch-up, has a window further back still.
+        missed = day - dt.timedelta(days=offset % 40)
+        assert await monitor._require_past_imagery(missed, MODEL) == "passed"
+
+
+@pytest.mark.asyncio
+async def test_a_lookahead_no_allowed_lag_covers_says_so(config, api, store):
+    api.get_model.return_value = lookahead_model(24)
+    with pytest.raises(IntegrationConfigurationError) as raised:
+        await make_monitor(config, api, store).submit()
+    message = str(raised.value)
+    assert "No imagery lag the setting allows (up to 730 days)" in message
+    assert "at least" not in message
+
+
+@pytest.mark.asyncio
+async def test_a_whole_number_float_lookahead_is_read(config, api, store):
+    api.get_model.return_value = lookahead_model(4.0)
+    with pytest.raises(IntegrationConfigurationError):
+        await make_monitor(config, api, store).submit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answers, check",
+    [
+        (None, "not_stated"),
+        ({}, "not_stated"),
+        ({"lookahead_duration": None}, "not_stated"),
+        ({"lookahead_duration": 0}, "not_stated"),
+        ({"lookahead_duration": "4"}, "unreadable"),
+        ({"lookahead_duration": 4.5}, "unreadable"),
+        ({"lookahead_duration": True}, "unreadable"),
+        ({"lookahead_duration": False}, "unreadable"),
+        ({"lookahead_duration": -2}, "unreadable"),
+        ({"lookahead_duration": 121}, "unreadable"),
+        ({"lookahead_duration": 10**9}, "unreadable"),
+    ],
+)
+async def test_a_model_without_a_usable_lookahead_is_submitted_and_the_result_says_why(
+    config, api, store, answers, check
+):
+    api.get_model.return_value = client.Model(id=MODEL, wizard_answers=answers)
+    result = await make_monitor(config, api, store).submit()
+    assert result["submitted_prediction_id"] == "p1"
+    assert result["lookahead_check"] == check
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_cannot_be_read_does_not_stop_the_submission(config, api, store):
+    api.get_model.side_effect = IntegrationConnectionError("timeout")
+    result = await make_monitor(config, api, store).submit()
+    assert result["submitted_prediction_id"] == "p1"
+    assert result["lookahead_check"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_a_recovered_prediction_is_not_checked_against_the_model(config, api, store):
+    api.get_model.return_value = lookahead_model(4)
+    api.search_predictions.return_value = client.PredictionSearchResponse(
+        records=[prediction("recovered")]
+    )
+    result = await make_monitor(config, api, store).submit()
+    assert result["recovered_prediction_id"] == "recovered"
+    assert "lookahead_check" not in result
+    api.get_model.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reported, kept",
+    [
+        ("2026-06-01T00:00:00+00:00", "2026-06-01T00:00:00+00:00"),
+        ("2026-06-01T00:00:00Z", "2026-06-01T00:00:00+00:00"),
+        ("2026-06-01T02:00:00+02:00", "2026-06-01T00:00:00+00:00"),
+        ("1 June 2026", "1 June 2026"),
+    ],
+)
+async def test_a_recovered_prediction_keeps_the_reference_date_it_was_sent_with(
+    config, api, store, reported, kept
+):
+    sent = prediction("recovered")
+    sent.start_time = reported
+    api.search_predictions.return_value = client.PredictionSearchResponse(records=[sent])
+    config.imagery_lag_days = 30
+    result = await make_monitor(config, api, store).submit()
+    assert result["reference_date"] == kept
+    assert store.value["jobs"][0]["reference_time"] == kept
+
+
+@pytest.mark.asyncio
+async def test_get_model_reads_the_wizard_answers():
+    def handler(request):
+        assert request.url.path == f"/api/v1/models/{MODEL}"
+        return httpx.Response(200, json={"records": [
+            {"id": MODEL, "name": "m", "wizard_answers": {"lookahead_duration": 4},
+             "checkpoint_token": "x"}
+        ], "meta": None, "errors": None})
+
+    async with client.OlmoEarthClient(
+        "https://example.test", "token", transport=httpx.MockTransport(handler)
+    ) as api:
+        model = await api.get_model(MODEL)
+    assert model.wizard_answers == {"lookahead_duration": 4}
+
+
+def test_imagery_lag_defaults_to_two_weeks_and_follows_the_extra_date(config):
+    assert config.imagery_lag_days == 14
+    order = PullEventsConfig.ui_schema()["ui:order"]
+    assert order.index("imagery_lag_days") == order.index("extra_prediction_on") + 1
 
 
 @pytest.mark.asyncio
@@ -811,12 +986,16 @@ async def test_unacknowledged_batch_stays_in_outbox(config, api, store):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [401, 422, 503])
 async def test_failed_submission_saves_nothing_and_posts_once(config, store, status):
-    posts = []
+    posts, reads = [], []
 
     def route(request):
         if request.url.path.endswith("/search"):
             return httpx.Response(200, json={"records": [], "meta": {"total": 0}})
-        posts.append(request)
+        if request.method == "POST":
+            posts.append(request)
+        # The model read before the POST fails the same way, once, and is passed over.
+        else:
+            reads.append(request)
         return httpx.Response(status, json={"detail": "failure"})
 
     async with client.OlmoEarthClient(
@@ -825,6 +1004,7 @@ async def test_failed_submission_saves_nothing_and_posts_once(config, store, sta
         with pytest.raises(IntegrationError):
             await make_monitor(config, api, store).submit()
     assert len(posts) == 1
+    assert len(reads) == 1
     assert store.value == {}
 
 
@@ -2140,3 +2320,115 @@ async def test_thumbnails_are_queued_with_event_acknowledgement(config, api, sto
         ("created-event", "before"), ("created-event", "after")]
     await monitor.flush_outbox()
     monitor.sender.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_status_check_reports_what_olmoearth_says_and_changes_nothing(config, api, store, activity_log):
+    await make_monitor(config, api, store).submit()
+    api.get_prediction.return_value = prediction("p1", status="running")
+    before = copy.deepcopy(store.value)
+    writes = store.set_state = AsyncMock(side_effect=store.set_state)
+
+    result = await make_monitor(config, api, store, NOW + dt.timedelta(hours=5)).status()
+
+    assert result["prediction_id"] == "p1"
+    assert result["prediction_name"] == before["jobs"][0]["name"]
+    assert result["model_id"] == MODEL
+    assert (result["olmoearth_status"], result["monitor_status"], result["in_flight"]) == ("running", "pending", True)
+    assert result["hours_since_submission"] == 5.0
+    assert "still working" in result["next_step"]
+    assert result["olmoearth_project_url"] == f"https://example.test/projects/{PROJECT}"
+    # Reads only: nothing saved, searched, sent or logged.
+    writes.assert_not_awaited()
+    assert store.value == before
+    api.search_features.assert_not_called()
+    activity_log.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "olmoearth, message, said",
+    [("completed", None, "result is ready"), ("failed", "out of memory", "marks this prediction as stopped")],
+)
+async def test_status_check_says_what_happens_next(config, api, store, olmoearth, message, said):
+    await make_monitor(config, api, store).submit()
+    found = prediction("p1", status=olmoearth)
+    found.error_message = message
+    api.get_prediction.return_value = found
+    result = await make_monitor(config, api, store).status()
+    assert result["olmoearth_status"] == olmoearth and result["olmoearth_message"] == message
+    assert said in result["next_step"]
+    assert store.value["jobs"][0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_status_check_of_a_prediction_olmoearth_no_longer_has(config, api, store):
+    await make_monitor(config, api, store).submit()
+    api.get_prediction.side_effect = IntegrationBadResponseError("gone", status_code=404)
+    result = await make_monitor(config, api, store).status()
+    assert result["olmoearth_status"] == "not_found"
+    assert store.value["jobs"][0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_status_check_with_nothing_in_flight_reports_the_latest_prediction(config, api, store):
+    await submit_and_complete(config, api, store)
+    result = await make_monitor(config, api, store).status()
+    assert (result["in_flight"], result["monitor_status"]) == (False, "complete")
+    assert "Nothing is in flight" in result["next_step"]
+
+
+@pytest.mark.asyncio
+async def test_status_check_before_any_prediction(config, api, store):
+    result = await make_monitor(config, api, store).status()
+    assert result["status"] == "no_prediction_submitted"
+    api.get_prediction.assert_not_called()
+    assert store.value == {}
+
+
+@pytest.mark.asyncio
+async def test_status_check_works_whatever_the_saved_settings_changed_to(config, api, store):
+    """It reads the ledger as saved, so a changed project does not stop it."""
+    await make_monitor(config, api, store).submit()
+    config.project_id = ORG
+    result = await make_monitor(config, api, store).status()
+    assert result["prediction_id"] == "p1"
+    # The link stays with the project the prediction was submitted to.
+    assert result["olmoearth_project_url"] == f"https://example.test/projects/{PROJECT}"
+
+
+@pytest.mark.asyncio
+async def test_run_results_carry_olmoearth_status_and_the_project_link(config, api, store):
+    submitted = await make_monitor(config, api, store).submit()
+    assert submitted["olmoearth_project_url"] == f"https://example.test/projects/{PROJECT}"
+    assert submitted["prediction_name"] == store.value["jobs"][0]["name"]
+
+    api.get_prediction.return_value = prediction("p1", status="running")
+    waiting = await make_monitor(config, api, store).collect()
+    assert waiting["job"]["olmoearth_status"] == "running" and waiting["job"]["status"] == "pending"
+    assert waiting["job"]["olmoearth_project_url"] == submitted["olmoearth_project_url"]
+
+    api.get_prediction.return_value = prediction("p1")
+    done = await make_monitor(config, api, store).collect()
+    assert done["job"]["olmoearth_status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_status_check_passes_on_an_olmoearth_failure_and_changes_nothing(config, api, store):
+    await seed(config, api, store)
+    saved = copy.deepcopy(store.value)
+    api.get_prediction.side_effect = IntegrationBadResponseError("server error", status_code=500)
+    with pytest.raises(IntegrationBadResponseError):
+        await make_monitor(config, api, store).status()
+    assert store.value == saved
+
+
+def test_status_check_is_a_button_without_settings():
+    from app.actions import handlers
+    from app.actions.configurations import CheckPredictionStatusConfig
+    from app.actions.core import ExecutableActionMixin, GenericActionConfiguration
+
+    assert issubclass(CheckPredictionStatusConfig, GenericActionConfiguration)
+    assert issubclass(CheckPredictionStatusConfig, ExecutableActionMixin)
+    assert CheckPredictionStatusConfig.schema().get("required", []) == []
+    assert handlers.action_check_prediction_status.action_title == "Check Prediction Status"

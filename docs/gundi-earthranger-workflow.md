@@ -48,7 +48,7 @@ These are logical responsibilities, not a verified deployment inventory. Gundi i
    Each event carries the detection polygon as a GeoJSON Feature in `geometry` and no point `location`, so the EarthRanger event type must use polygon geometry.
 7. Gundi routes events to EarthRanger. An ingestion receipt does not prove final destination delivery; verify that separately.
 
-The model reference time is the due slot minus an imagery lag (14 days, `IMAGERY_LAG_DAYS`). Its own model configuration controls imagery lookbehind. Cadence is not the model's observation window or date precision.
+The model reference time is the due slot minus an imagery lag (the **Imagery lag (days)** setting, 14 by default). Its own model configuration controls which imagery it needs around that time; a model that needs imagery after the reference date needs a longer lag. Cadence is not the model's observation window or date precision.
 
 ## Change dates and repeated detections
 
