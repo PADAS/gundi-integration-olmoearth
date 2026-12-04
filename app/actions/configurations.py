@@ -88,6 +88,9 @@ def _reference(action: str, params: Optional[dict] = None, target: str = "self")
     return {"action": action, "target": target, "params": params or {}, "allow_free_text": True}
 
 
+MAX_IMAGERY_LAG_DAYS = 730
+
+
 class PullEventsConfig(PullActionConfiguration):
     viewer_config_id: Optional[UUID] = FieldWithUIOptions(
         None,
@@ -132,7 +135,7 @@ class PullEventsConfig(PullActionConfiguration):
     imagery_lag_days: int = FieldWithUIOptions(
         14,
         ge=0,
-        le=730,
+        le=MAX_IMAGERY_LAG_DAYS,
         title="Imagery lag (days)",
         description="Each prediction's reference date is its prediction date minus this many days. Keep 14 for a model that only looks back from the reference date. A model that also needs imagery after the reference date needs a lag longer than that later period; Submit LCC Predictions says how long when it can tell. Applies to new predictions.",
     )

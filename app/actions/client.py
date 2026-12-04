@@ -411,9 +411,11 @@ class OlmoEarthClient:
         payload = await self._request("POST", path, request.as_body())
         return self._parse(NamedRecordResponse, payload, path)
 
-    async def get_model(self, model_id: str) -> Model:
+    async def get_model(self, model_id: str, attempts: int = 3) -> Model:
         path = f"/api/v1/models/{model_id}"
-        return self._one(ModelResponse, await self._request("GET", path), path)
+        return self._one(
+            ModelResponse, await self._request("GET", path, attempts=attempts), path
+        )
 
     async def search_features(
         self, result_id: str, request: FeatureSearchRequest

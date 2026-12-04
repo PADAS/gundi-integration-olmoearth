@@ -72,7 +72,9 @@ Before it sends a prediction, Submit LCC Predictions reads the model from OlmoEa
 the model says how many months of imagery it needs after the reference date
 (`wizard_answers.lookahead_duration`, present on models built with Studio's fine-tuning
 wizard) and that period would end in the future, the action fails with the lag to set and
-submits nothing. The same prediction date is tried again on the next run. A model that does
+submits nothing. The lag it names, 31 days for each month plus one, is long enough for every
+prediction date. The result of a submission says how the check went (`lookahead_check`:
+`passed`, `not_stated`, or `skipped` when the model could not be read). The same prediction date is tried again on the next run. A model that does
 not say is not checked: with too short a lag OlmoEarth stops its prediction with
 "observation window extends to ..., which is in the future", shown as a warning in the
 Collect LCC Events activity log. That the period is counted in months was read off one
