@@ -93,6 +93,9 @@ class MemoryState:
     async def set_state(self, *args):
         self.value = copy.deepcopy(args[-1])
 
+    async def delete_state(self, *args, **kwargs):
+        self.value = {}
+
 
 @pytest.fixture
 def store():
@@ -2264,3 +2267,138 @@ def test_status_check_is_a_button_without_settings():
     assert issubclass(CheckPredictionStatusConfig, ExecutableActionMixin)
     assert CheckPredictionStatusConfig.schema().get("required", []) == []
     assert handlers.action_check_prediction_status.action_title == "Check Prediction Status"
+
+
+# -- Reset Monitor ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_reset_forgets_the_saved_state_and_says_what_it_was(config, api, store):
+    await make_monitor(config, api, store).submit()
+    result = await monitor_module.reset_monitor(store, "integration-1")
+    assert result["status"] == "reset"
+    assert result["forgotten"] == {
+        "project_id": PROJECT,
+        "predictions": 1,
+        "predictions_in_flight": ["p1"],
+        "sites_alerted": 0,
+        "events_waiting": 0,
+        "thumbnails_waiting": 0,
+    }
+    assert store.value == {}
+
+
+@pytest.mark.asyncio
+async def test_reset_with_nothing_saved_changes_nothing(store):
+    assert await monitor_module.reset_monitor(store, "integration-1") == {
+        "status": "nothing_to_reset"
+    }
+
+
+@pytest.mark.asyncio
+async def test_reset_clears_state_it_cannot_read(store):
+    store.value = {"jobs": "not a list"}
+    result = await monitor_module.reset_monitor(store, "integration-1")
+    assert result["forgotten"] == {"unreadable": True}
+    assert store.value == {}
+
+
+@pytest.mark.asyncio
+async def test_a_monitor_moved_to_another_project_runs_again_after_a_reset(config, api, store):
+    await make_monitor(config, api, store).submit()
+    config.project_id = ORG
+    with pytest.raises(IntegrationConfigurationError, match="project_id"):
+        await make_monitor(config, api, store).submit()
+    await monitor_module.reset_monitor(store, "integration-1")
+    api.create_prediction.return_value = prediction("p2", status="pending")
+    result = await make_monitor(config, api, store).submit()
+    assert result["submitted_prediction_id"] == "p2"
+    assert api.create_prediction.call_args.args[0]["project_id"] == ORG
+    assert store.value["identity"]["project_id"] == ORG
+    assert [job["prediction_id"] for job in store.value["jobs"]] == ["p2"]
+
+
+class LockingState(MemoryState):
+    """MemoryState with the run lock the handlers take."""
+
+    def __init__(self, locked=False):
+        super().__init__()
+        self.locked = locked
+        self.released = 0
+
+    async def set_if_absent(self, *args, **kwargs):
+        if self.locked:
+            return False
+        self.locked = True
+        return True
+
+    async def delete_state(self, *args, source_id="no-source"):
+        if source_id == "lock":
+            self.locked = False
+            self.released += 1
+        else:
+            self.value = {}
+
+
+@pytest.fixture
+def reset_store(mocker):
+    from app.actions.configurations import ResetMonitorConfig  # noqa: F401
+
+    mocker.patch("app.services.activity_logger.publish_event", AsyncMock())
+    saved = LockingState()
+    saved.value = {"identity": {"project_id": PROJECT}}
+    mocker.patch.object(handlers, "state_manager", saved)
+    return saved
+
+
+def today():
+    return dt.datetime.now(UTC).date()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [None, "yesterday", "tomorrow"])
+async def test_reset_needs_todays_date_and_changes_nothing_without_it(reset_store, confirm):
+    from app.actions.configurations import ResetMonitorConfig
+
+    days = {"yesterday": -1, "tomorrow": 1}
+    confirm_on = today() + dt.timedelta(days=days[confirm]) if confirm else None
+    with pytest.raises(IntegrationConfigurationError, match="not confirmed"):
+        await handlers.action_reset_monitor(
+            SimpleNamespace(id="integration-1"), ResetMonitorConfig(confirm_on=confirm_on)
+        )
+    assert reset_store.value == {"identity": {"project_id": PROJECT}}
+    assert not reset_store.locked and reset_store.released == 0
+
+
+@pytest.mark.asyncio
+async def test_confirmed_reset_clears_the_state_and_releases_the_lock(reset_store):
+    from app.actions.configurations import ResetMonitorConfig
+
+    result = await handlers.action_reset_monitor(
+        SimpleNamespace(id="integration-1"), ResetMonitorConfig(confirm_on=today())
+    )
+    assert result["status"] == "reset"
+    assert result["forgotten"]["project_id"] == PROJECT
+    assert reset_store.value == {}
+    assert not reset_store.locked and reset_store.released == 1
+
+
+@pytest.mark.asyncio
+async def test_reset_waits_for_a_running_action(reset_store):
+    from app.actions.configurations import ResetMonitorConfig
+
+    reset_store.locked = True
+    result = await handlers.action_reset_monitor(
+        SimpleNamespace(id="integration-1"), ResetMonitorConfig(confirm_on=today())
+    )
+    assert result == {"status": "already_running"}
+    assert reset_store.value == {"identity": {"project_id": PROJECT}}
+    # The lock belongs to the running action; it is not released here.
+    assert reset_store.locked and reset_store.released == 0
+
+
+def test_reset_is_a_button_with_one_optional_confirmation():
+    from app.actions.configurations import ResetMonitorConfig
+
+    schema = ResetMonitorConfig.schema()
+    assert schema.get("required", []) == []
+    assert list(schema["properties"]) == ["confirm_on"]
+    assert handlers.action_reset_monitor.action_title == "Reset Monitor"

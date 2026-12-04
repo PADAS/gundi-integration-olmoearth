@@ -243,6 +243,16 @@ class CheckPredictionStatusConfig(GenericActionConfiguration, ExecutableActionMi
     """Asks OlmoEarth how the latest prediction is doing. Changes nothing."""
 
 
+class ResetMonitorConfig(GenericActionConfiguration, ExecutableActionMixin):
+    """Forgets everything the monitor has saved, so it starts again from its settings."""
+
+    confirm_on: Optional[date] = FieldWithUIOptions(
+        None,
+        title="Confirm with today's date (UTC)",
+        description="Reset Monitor forgets this monitor's predictions, its schedule position, the changes it has already alerted on and anything waiting to be sent. It runs only when this is today's date, so a saved confirmation stops working the next day. Changes already sent to EarthRanger are sent again as new events if a later prediction finds them.",
+    )
+
+
 class CreateEventTypeConfig(GenericActionConfiguration, ExecutableActionMixin):
     """Adds the default event type to the connected EarthRanger site."""
 

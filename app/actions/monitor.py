@@ -104,6 +104,39 @@ def build_feature_query(
     )
 
 
+async def reset_monitor(store: IntegrationStateManager, integration_id: str) -> dict:
+    """Forget everything saved for the monitor and say what that was.
+
+    The ledger is not loaded through a Monitor: a reset has to work on state the
+    settings no longer match, and on state that can no longer be read."""
+    raw = await store.get_state(integration_id, STATE_ACTION)
+    if not raw:
+        return {"status": "nothing_to_reset"}
+    try:
+        state = MonitorState.parse_obj(raw)
+        forgotten = {
+            "project_id": state.identity.get("project_id"),
+            "predictions": len(state.jobs),
+            # Still running in OlmoEarth; nothing collects their results any more.
+            "predictions_in_flight": [
+                job.prediction_id for job in state.jobs if job.status in ACTIVE_JOB_STATUSES
+            ],
+            "sites_alerted": len(state.sites),
+            "events_waiting": len(state.outbox.events) if state.outbox else 0,
+            "thumbnails_waiting": len(state.thumbnails),
+        }
+    except ValueError:
+        forgotten = {"unreadable": True}
+    await store.delete_state(integration_id, STATE_ACTION)
+    return {
+        "status": "reset",
+        "forgotten": forgotten,
+        "next_step": "The monitor starts again from its settings on the next Submit LCC "
+        "Predictions run. The schedule counts from the first prediction date on or "
+        "after today.",
+    }
+
+
 class Monitor:
     def __init__(
         self,
