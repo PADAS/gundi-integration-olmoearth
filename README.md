@@ -159,8 +159,11 @@ An update refreshes the change window, form fields, prediction IDs, viewer link
 merges or replaces details. Gundi updates event details only, so the polygon, title and
 event date stay as first sent. Updates are silent: they do not reopen an event a ranger
 resolved. When one prediction splits a change into several polygons in one cell, the event
-shows the first polygon only. An update that fails three runs in a row is dropped with a portal warning, and
-the event keeps its earlier details. Each collection run reports `events_sent`,
+shows the first polygon only. An update that fails for a reason that may pass (no connection, a 5xx, Gundi
+not giving out the API key) is tried again on the next scheduled collection, not within
+seconds, so one short outage does not use up its attempts. After three failed runs, or
+at once for any other failure, it is dropped with a portal warning, and the event keeps
+its earlier details. Each collection run reports `events_sent`,
 `events_updated` and `known_changes`.
 
 `site_id` is a stand-in until OlmoEarth assigns its own site or change-track IDs. A site
@@ -179,7 +182,10 @@ the schedule position, one small record per alerted change (its Gundi event ID a
 prediction that sent it), and the delivery outbox. Because it is one value, every save is
 atomic. Configure durable Redis persistence/backups before a real deployment: losing it
 means every change is sent as a new event again. State saved before alerts existed keeps
-its sites' changes as alerted, without event IDs, so those events are not updated.
+its sites' changes as alerted, without event IDs, so those events are not updated. An
+outbox page saved by that version is still delivered, but its events do not claim those
+records: such an event may be a repeat of an earlier one, so it gets no updates, and
+setting it aside leaves the change counted as alerted.
 
 There is no prediction-creation or feature-time watermark: late-completing jobs remain
 tracked. A run lock (the template's `set_if_absent`, expiring a few minutes after the

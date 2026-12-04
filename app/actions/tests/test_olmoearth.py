@@ -667,9 +667,21 @@ async def test_distant_detection_is_a_different_change(config, api, store):
 
 
 @pytest.mark.asyncio
-async def test_failed_update_is_retried_then_dropped(config, api, store, activity_log):
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx.ConnectError("down"),
+        # The sender's empty API-key lookup, which the runner would retry.
+        IntegrationBadResponseError("Gundi returned no API key for integration 1."),
+    ],
+)
+async def test_failed_update_is_retried_then_dropped(
+    config, api, store, activity_log, failure
+):
+    """Retried on later scheduled runs: the failure is reported as one the runner
+    does not redeliver within seconds, which would spend every attempt at once."""
     monitor = await seed(config, api, store)
-    monitor.sender.update = AsyncMock(side_effect=httpx.ConnectError("down"))
+    monitor.sender.update = AsyncMock(side_effect=failure)
     api.search_features.return_value = page([feature()])
     monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
     await monitor.collect()
@@ -679,8 +691,10 @@ async def test_failed_update_is_retried_then_dropped(config, api, store, activit
     await monitor.save()
     api.get_prediction.return_value = prediction("p2", result_id="r2")
     for _ in range(monitor_module.UPDATE_ATTEMPTS - 1):
-        with pytest.raises(httpx.ConnectError):
+        with pytest.raises(GundiDeliveryError, match="next collection tries again") as raised:
             await monitor.collect()
+        assert raised.value.__cause__ is failure
+        assert is_retryable_failure(raised.value) is False
         assert store.value["outbox"]["updates"]
         assert store.value["jobs"][1]["offset"] == 0
     result = await monitor.collect()
@@ -702,7 +716,7 @@ async def test_new_events_are_not_resent_when_an_update_fails(config, api, store
     await monitor.collect()
     monitor.sender.send.reset_mock()
     monitor.sender.send.return_value = [{"object_id": "gundi-event-2"}]
-    with pytest.raises(httpx.ConnectError):
+    with pytest.raises(GundiDeliveryError):
         await run_second_prediction(
             monitor, config, api, [feature(), feature("road", change_type="new_road")]
         )
@@ -1102,6 +1116,55 @@ async def test_page_saved_before_alerts_records_its_event_ids(config, api, store
     await monitor.collect()
     (alert,) = store.value["alerts"].values()
     assert alert["gundi_event_id"] == "gundi-event-1"
+
+
+def as_saved_before_alerts(value):
+    """Saved state as the previous version kept it: site records, no alerts."""
+    for key, alert in value.pop("alerts").items():
+        site, change_type = key.rsplit(":", 1)
+        value.setdefault("sites", {})[site] = {
+            "first_seen_at": alert["first_sent_at"],
+            "last_prediction_id": alert["last_run_id"],
+            "change_types": {change_type: alert["last_run_id"]},
+        }
+
+
+@pytest.mark.asyncio
+async def test_older_outbox_event_does_not_claim_a_migrated_alert(config, api, store):
+    """A migrated record may stand for an earlier event than the one in the page
+    (a repeat, or another polygon), so it gets no Gundi ID and is never updated."""
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature()])
+    monitor.sender.send.side_effect = IntegrationConnectionError("portal down")
+    with pytest.raises(IntegrationConnectionError):
+        await monitor.collect()
+    as_saved_before_alerts(store.value)
+    later = make_monitor(config, api, store)
+    later.sender.send.return_value = [{"object_id": "gundi-event-2"}]
+    result = await later.collect()
+    assert result["events_sent"] == 1
+    (alert,) = store.value["alerts"].values()
+    assert alert["gundi_event_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_rejected_older_outbox_event_keeps_a_migrated_alert(config, api, store):
+    """The record may stand for an event delivered earlier; dropping it would
+    send the change again as a new event."""
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page(spread("f1", "f2"))
+    monitor.sender.send.side_effect = IntegrationConnectionError("portal down")
+    with pytest.raises(IntegrationConnectionError):
+        await monitor.collect()
+    as_saved_before_alerts(store.value)
+    later = make_monitor(config, api, store)
+    later.sender.send.side_effect = [
+        GundiRejectedEvents({0: "invalid"}),
+        [{"object_id": "e2"}],
+    ]
+    result = await later.collect()
+    assert result["events_rejected"] == 1
+    assert len(store.value["alerts"]) == 2
 
 
 @pytest.mark.asyncio

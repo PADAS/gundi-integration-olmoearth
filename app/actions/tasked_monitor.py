@@ -29,7 +29,7 @@ from app.olmoearth.detection import (
     parse_change_date,
 )
 from app.olmoearth.imagery import select_thumbnail
-from app.olmoearth.ledger import EventUpdate, Outbox, ThumbnailDelivery
+from app.olmoearth.ledger import AlertRecord, EventUpdate, Outbox, ThumbnailDelivery
 from app.services.activity_logger import LogLevel, log_action_activity
 from app.services.errors import (
     IntegrationConnectionError,
@@ -37,7 +37,7 @@ from app.services.errors import (
     IntegrationConfigurationError,
     IntegrationError,
 )
-from app.services.retry_policies import is_retryable_failure, is_transient_gundi_error
+from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
 
 from .configurations import MAX_IMAGERY_LAG_DAYS, Cadence, PullEventsConfig
@@ -648,15 +648,31 @@ class Monitor:
         box.events = kept
         return acknowledgements, refused
 
+    def _own_alert(self, event: dict) -> Optional[AlertRecord]:
+        """The alert record this event created, or None.
+
+        A record keeps the external_event_id of the event that created it. An event
+        from an outbox saved before alerts were kept can share its key with a record
+        migrated from the site records, which may stand for an earlier event (it
+        could be a repeat, or one of several polygons of the change); it is left as
+        it is.
+        """
+        alert = self.state.alerts.get(event_alert_key(event))
+        event_id = event.get("event_details", {}).get("external_event_id")
+        if alert and event_id and alert.external_event_id == event_id:
+            return alert
+        return None
+
     def _take_out_of_alerts(self, dropped: list[dict]) -> None:
         """Forget the changes that only dropped events alerted.
 
-        Every event in a page is a new one, whose alert record the page created and
-        saved as if the event would be delivered. Without an event behind it, the
-        record would make later runs treat the change as alerted and never send it.
+        Each new event's alert record was saved as if the event would be delivered.
+        Without an event behind it, the record would make later runs treat the
+        change as alerted and never send it.
         """
         for event in dropped:
-            self.state.alerts.pop(event_alert_key(event), None)
+            if self._own_alert(event):
+                self.state.alerts.pop(event_alert_key(event))
 
     async def flush_outbox(self) -> list[dict]:
         """Deliver and commit the pending page, if any; return the events it created.
@@ -683,10 +699,10 @@ class Monitor:
                 )
             created = box.events
             # Keep each new event's Gundi ID, so later runs can update it. An event
-            # without an alert key (saved by an older version) is not tracked: a
-            # crash here would resend a batch Gundi already accepted.
+            # without its own alert record (saved by an older version) is not
+            # tracked: a crash here would resend a batch Gundi already accepted.
             for event, ack in zip(created, acknowledgements):
-                alert = self.state.alerts.get(event_alert_key(event))
+                alert = self._own_alert(event)
                 if alert and (event_id := acknowledged_id(ack)):
                     alert.gundi_event_id = event_id
             if job.include_thumbnails:
@@ -718,9 +734,14 @@ class Monitor:
             await self.sender.update(update.event_id, update.changes)
         except Exception as exc:
             update.attempts += 1
-            if is_transient_gundi_error(exc) and update.attempts < UPDATE_ATTEMPTS:
+            if is_retryable_failure(exc) and update.attempts < UPDATE_ATTEMPTS:
                 await self.save()
-                raise
+                # Not left for the runner to redeliver within seconds, which would
+                # spend every attempt in one outage: the next scheduled run retries.
+                raise GundiDeliveryError(
+                    f"Could not update event {update.event_id} ({exc}); the next "
+                    "collection tries again."
+                ) from exc
             await log_action_activity(
                 self.integration_id,
                 COLLECT_ACTION,
