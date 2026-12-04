@@ -201,12 +201,18 @@ async def _create_at(gundi: GundiClient, destination, settings: dict) -> dict:
         "status": outcome["status"],
         "category": outcome.get("category"),
     }
+    warnings = []
     if outcome["status"] == "already_exists" and outcome.get("geometry_type") != settings["geometry_type"]:
         # Detections are polygons; a point event type cannot show them.
-        result["warning"] = (
+        warnings.append(
             f"The existing event type takes {outcome.get('geometry_type') or 'point'} "
             f"geometry; detections need {settings['geometry_type']}."
         )
+    if outcome.get("is_active") is False:
+        # Reported by EarthRanger integrations that say whether the type is active.
+        warnings.append("The existing event type is inactive. Activate it in EarthRanger.")
+    if warnings:
+        result["warning"] = " ".join(warnings)
     return result
 
 

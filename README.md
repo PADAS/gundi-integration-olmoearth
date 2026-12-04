@@ -206,7 +206,7 @@ Events form (default `olmoearth_detection`). There are two ways to set it up:
   (`olmoearth_detection`, polygon geometry, with the form the events fill, kept in
   `app/actions/default_event_type.json`) to every connected EarthRanger site that lacks it.
   A site that already has an event type with that value is left as it is; the result says
-  so, and warns if that type does not take polygons. The category must already exist.
+  so, and warns if that type does not take polygons or is inactive. The category must already exist.
 
 The EarthRanger integration does the creating. This connector asks Gundi to run that
 integration's `create_event_type` action at each connected EarthRanger site

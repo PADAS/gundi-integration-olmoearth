@@ -405,3 +405,25 @@ async def test_combined_error_gives_each_reason_once_punctuated(gundi):
     message = raised.value.message
     assert ".)" not in message and ".." not in message
     assert "Partner: skipped (Belongs to another organization" in message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("geometry, warned", [("Polygon", ["inactive"]), ("Point", ["Polygon", "inactive"])])
+async def test_existing_event_type_that_is_inactive_is_flagged(gundi, geometry, warned):
+    gundi.answers["id-Reserve"] = httpx.Response(200, json={
+        "status": "already_exists", "event_type": "olmoearth_detection",
+        "category": "security", "geometry_type": geometry, "is_active": False,
+    })
+    result = await event_type.create_default_event_type("integration-1", "monitoring")
+    assert all(word in result["destinations"][0]["warning"] for word in warned)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", [True, None])
+async def test_event_type_not_known_to_be_inactive_is_not_flagged(gundi, active):
+    gundi.answers["id-Reserve"] = httpx.Response(200, json={
+        "status": "already_exists", "event_type": "olmoearth_detection",
+        "category": "security", "geometry_type": "Polygon", "is_active": active,
+    })
+    result = await event_type.create_default_event_type("integration-1", "monitoring")
+    assert "warning" not in result["destinations"][0]
