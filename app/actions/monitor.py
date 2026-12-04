@@ -119,6 +119,8 @@ class Monitor:
         self.state: MonitorState
         # Events this run set aside because Gundi rejected them.
         self.rejected = 0
+        # What OlmoEarth said about the active prediction when this run asked.
+        self.olmoearth_status: Optional[str] = None
 
     async def load(self):
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
@@ -288,7 +290,61 @@ class Monitor:
             self.state.next_slot += 1
         await self.save()
         key = "recovered_prediction_id" if recovered else "submitted_prediction_id"
-        return {key: prediction.id, "reference_date": reference, "model_id": model_id}
+        return {
+            key: prediction.id,
+            "prediction_name": name,
+            "reference_date": reference,
+            "model_id": model_id,
+            "olmoearth_project_url": self._project_url(),
+        }
+
+    def _project_url(self) -> str:
+        """The project's page in OlmoEarth Studio, where its predictions are listed."""
+        return f"{self.api.base_url}/projects/{self.config.project_id}"
+
+    async def status(self) -> dict:
+        """What OlmoEarth says about the latest prediction, without changing anything:
+        the ledger is read as saved, nothing is collected, sent or written."""
+        raw = await self.store.get_state(self.integration_id, STATE_ACTION)
+        state = MonitorState.parse_obj(raw) if raw else None
+        if state is None or not state.jobs:
+            return {"status": "no_prediction_submitted", "olmoearth_project_url": self._project_url()}
+        job = next(
+            (j for j in state.jobs if j.status in ACTIVE_JOB_STATUSES), state.jobs[-1]
+        )
+        try:
+            prediction = await self.api.get_prediction(job.prediction_id)
+            olmoearth_status, detail = prediction.status, prediction.error_message
+        except IntegrationBadResponseError as exc:
+            if exc.status_code != 404:
+                raise
+            olmoearth_status, detail = "not_found", "The prediction no longer exists in OlmoEarth."
+        waited = self.now - job.submitted_at
+        in_flight = job.status in ACTIVE_JOB_STATUSES
+        if not in_flight:
+            next_step = "Nothing is in flight. Submit LCC Predictions sends the next one when it is due."
+        elif olmoearth_status == "completed":
+            next_step = "The result is ready. The next Collect LCC Events run reads it and sends the events."
+        elif olmoearth_status in ("failed", "cancelled", "not_found"):
+            next_step = "The next Collect LCC Events run marks this prediction as stopped."
+        else:
+            next_step = (
+                "OlmoEarth is still working. Collect LCC Events checks again on its next run "
+                f"and gives up {MAX_PREDICTION_WAIT.days} days after the submission."
+            )
+        return {
+            "prediction_id": job.prediction_id,
+            "prediction_name": job.name,
+            "model_id": job.model_id or state.model_id or state.identity.get("model_id"),
+            "submitted_at": job.submitted_at.isoformat(),
+            "hours_since_submission": round(waited.total_seconds() / 3600, 1),
+            "olmoearth_status": olmoearth_status,
+            "olmoearth_message": detail,
+            "monitor_status": job.status.value,
+            "in_flight": in_flight,
+            "next_step": next_step,
+            "olmoearth_project_url": self._project_url(),
+        }
 
     async def _find_prediction(self, name: str, project_id: str) -> Optional[Prediction]:
         """The prediction with this name, whatever model it was sent with: the name
@@ -583,6 +639,7 @@ class Monitor:
         """Advance the active job from its prediction; True once it has a result to page."""
         try:
             prediction = await self.api.get_prediction(job.prediction_id)
+            self.olmoearth_status = prediction.status
         except IntegrationBadResponseError as exc:
             if exc.status_code == 404:
                 await self._fail_job(
@@ -731,6 +788,7 @@ class Monitor:
 
     async def collect(self) -> dict:
         self.rejected = 0
+        self.olmoearth_status = None
         await self.load()
         pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
@@ -759,6 +817,9 @@ class Monitor:
                 "prediction_id": worked_on.prediction_id,
                 "model_id": worked_on.model_id,
                 "status": worked_on.status.value,
+                # What OlmoEarth said when this run asked; empty if it did not ask.
+                "olmoearth_status": self.olmoearth_status,
+                "olmoearth_project_url": self._project_url(),
                 "offset": worked_on.offset,
                 "events_rejected_total": len(worked_on.set_aside),
                 "error": worked_on.error,

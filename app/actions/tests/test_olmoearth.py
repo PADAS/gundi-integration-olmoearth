@@ -1972,3 +1972,102 @@ async def test_thumbnails_are_queued_with_event_acknowledgement(config, api, sto
         ("created-event", "before"), ("created-event", "after")]
     await monitor.flush_outbox()
     monitor.sender.send.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_status_check_reports_what_olmoearth_says_and_changes_nothing(config, api, store, activity_log):
+    await make_monitor(config, api, store).submit()
+    api.get_prediction.return_value = prediction("p1", status="running")
+    before = copy.deepcopy(store.value)
+    writes = store.set_state = AsyncMock(side_effect=store.set_state)
+
+    result = await make_monitor(config, api, store, NOW + dt.timedelta(hours=5)).status()
+
+    assert result["prediction_id"] == "p1"
+    assert result["prediction_name"] == before["jobs"][0]["name"]
+    assert result["model_id"] == MODEL
+    assert (result["olmoearth_status"], result["monitor_status"], result["in_flight"]) == ("running", "pending", True)
+    assert result["hours_since_submission"] == 5.0
+    assert "still working" in result["next_step"]
+    assert result["olmoearth_project_url"] == f"https://example.test/projects/{PROJECT}"
+    # Reads only: nothing saved, searched, sent or logged.
+    writes.assert_not_awaited()
+    assert store.value == before
+    api.search_features.assert_not_called()
+    activity_log.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "olmoearth, message, said",
+    [("completed", None, "result is ready"), ("failed", "out of memory", "marks this prediction as stopped")],
+)
+async def test_status_check_says_what_happens_next(config, api, store, olmoearth, message, said):
+    await make_monitor(config, api, store).submit()
+    found = prediction("p1", status=olmoearth)
+    found.error_message = message
+    api.get_prediction.return_value = found
+    result = await make_monitor(config, api, store).status()
+    assert result["olmoearth_status"] == olmoearth and result["olmoearth_message"] == message
+    assert said in result["next_step"]
+    assert store.value["jobs"][0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_status_check_of_a_prediction_olmoearth_no_longer_has(config, api, store):
+    await make_monitor(config, api, store).submit()
+    api.get_prediction.side_effect = IntegrationBadResponseError("gone", status_code=404)
+    result = await make_monitor(config, api, store).status()
+    assert result["olmoearth_status"] == "not_found"
+    assert store.value["jobs"][0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_status_check_with_nothing_in_flight_reports_the_latest_prediction(config, api, store):
+    await submit_and_complete(config, api, store)
+    result = await make_monitor(config, api, store).status()
+    assert (result["in_flight"], result["monitor_status"]) == (False, "complete")
+    assert "Nothing is in flight" in result["next_step"]
+
+
+@pytest.mark.asyncio
+async def test_status_check_before_any_prediction(config, api, store):
+    result = await make_monitor(config, api, store).status()
+    assert result["status"] == "no_prediction_submitted"
+    api.get_prediction.assert_not_called()
+    assert store.value == {}
+
+
+@pytest.mark.asyncio
+async def test_status_check_works_whatever_the_saved_settings_changed_to(config, api, store):
+    """It reads the ledger as saved, so a changed project does not stop it."""
+    await make_monitor(config, api, store).submit()
+    config.project_id = ORG
+    result = await make_monitor(config, api, store).status()
+    assert result["prediction_id"] == "p1"
+
+
+@pytest.mark.asyncio
+async def test_run_results_carry_olmoearth_status_and_the_project_link(config, api, store):
+    submitted = await make_monitor(config, api, store).submit()
+    assert submitted["olmoearth_project_url"] == f"https://example.test/projects/{PROJECT}"
+    assert submitted["prediction_name"] == store.value["jobs"][0]["name"]
+
+    api.get_prediction.return_value = prediction("p1", status="running")
+    waiting = await make_monitor(config, api, store).collect()
+    assert waiting["job"]["olmoearth_status"] == "running" and waiting["job"]["status"] == "pending"
+    assert waiting["job"]["olmoearth_project_url"] == submitted["olmoearth_project_url"]
+
+    api.get_prediction.return_value = prediction("p1")
+    done = await make_monitor(config, api, store).collect()
+    assert done["job"]["olmoearth_status"] == "completed"
+
+
+def test_status_check_is_a_button_without_settings():
+    from app.actions import handlers
+    from app.actions.configurations import CheckPredictionStatusConfig
+    from app.actions.core import ExecutableActionMixin, GenericActionConfiguration
+
+    assert issubclass(CheckPredictionStatusConfig, (GenericActionConfiguration, ExecutableActionMixin))
+    assert CheckPredictionStatusConfig.schema().get("required", []) == []
+    assert handlers.action_check_prediction_status.action_title == "Check Prediction Status"

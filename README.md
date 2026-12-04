@@ -52,6 +52,7 @@ Neither IDs nor the OlmoEarth environment are hardcoded in the connector.
 | `auth` | on demand | Verify token using authenticated prediction search. |
 | `submit_predictions` | every four hours, opt-in | Submit one due schedule slot if no job is in flight. |
 | `pull_events` | every four hours, at :15 | Poll the active job, filter features, and deliver events. |
+| `check_prediction_status` | on demand | Ask OlmoEarth how the latest prediction is doing. Changes nothing. |
 | `list_projects` | reference lookup | Project dropdown: projects the API token can access. |
 | `list_models` | reference lookup | Model dropdown: finished fine-tuned models in a project. |
 
@@ -70,6 +71,20 @@ annual coverage. Missed slots catch up oldest first, with at most one job in fli
 **Extra prediction on** sends one prediction on that date (or as soon as it is due),
 on top of the schedule and without moving it. Set it to today to send one now; each date
 runs once, so saving the form again does not resend it.
+
+## Watching a prediction
+
+Collection looks at the prediction only when **Collect LCC Events** runs, every four hours.
+In between:
+
+- **Check Prediction Status** asks OlmoEarth about the prediction in flight (or the latest
+  one, when none is) and reports OlmoEarth's own status and message, how long ago it was
+  submitted, the monitor's status for it, and what happens next. It reads only: nothing is
+  collected, sent or saved, so it can be run at any time, also while another action runs.
+- The result of **Submit LCC Predictions** carries the prediction's ID and name and
+  `olmoearth_project_url`, the project's page in OlmoEarth Studio.
+- The `job` in the result of **Collect LCC Events** carries `olmoearth_status`, what
+  OlmoEarth said when that run asked, and the same link.
 
 ## Dates and repeated detections
 

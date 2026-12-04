@@ -228,6 +228,10 @@ class ListModelsConfig(ReferenceActionConfiguration):
     project_id: UUID
 
 
+class CheckPredictionStatusConfig(GenericActionConfiguration, ExecutableActionMixin):
+    """Asks OlmoEarth how the latest prediction is doing. Changes nothing."""
+
+
 class CreateEventTypeConfig(GenericActionConfiguration, ExecutableActionMixin):
     """Adds the default event type to the connected EarthRanger site."""
 
