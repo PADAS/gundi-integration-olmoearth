@@ -494,7 +494,7 @@ async def test_search_window_is_explicitly_incomplete(config, api, store):
 @pytest.mark.asyncio
 async def test_config_changes_do_not_mix_monitor_identity(config, api, store):
     await seed(config, api, store)
-    config.model_id = ORG
+    config.project_id = ORG
     with pytest.raises(IntegrationConfigurationError, match="new monitor"):
         await make_monitor(config, api, store).collect()
 
@@ -1219,9 +1219,97 @@ async def test_deleted_prediction_fails_its_job_instead_of_wedging(config, api, 
 @pytest.mark.asyncio
 async def test_identity_change_names_the_changed_settings(config, api, store):
     await seed(config, api, store)
-    config.model_id = ORG
-    with pytest.raises(IntegrationConfigurationError, match=r"\(model_id\)"):
+    config.project_id = ORG
+    with pytest.raises(IntegrationConfigurationError, match=r"\(project_id\)"):
         await make_monitor(config, api, store).collect()
+
+
+def model_changes(activity_log):
+    return [call for call in activity_log.await_args_list if "model changed" in call.args[2]]
+
+
+@pytest.mark.asyncio
+async def test_model_change_applies_to_later_predictions_and_keeps_the_monitor(
+    config, api, store, activity_log
+):
+    """Switching the model does not need a new integration or reset anything."""
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature()])
+    await monitor.collect()
+    before = store.value
+    assert before["jobs"][0]["status"] == "complete" and before["sites"]
+
+    config.model_id = ORG
+    result = await make_monitor(config, api, store).submit()
+
+    assert "submitted_prediction_id" in result
+    assert api.create_prediction.await_args.args[0]["model_id"] == ORG
+    after = store.value
+    # The earlier job keeps the model it ran with; the new one records the new model.
+    assert [job["model_id"] for job in after["jobs"]] == [MODEL, ORG]
+    assert after["sites"] == before["sites"]
+    assert after["schedule"] == before["schedule"]
+    (change,) = model_changes(activity_log)
+    assert MODEL in change.args[2] and ORG in change.args[2]
+    assert change.kwargs["level"] == monitor_module.LogLevel.WARNING
+
+    # Announced once, not on every run.
+    await make_monitor(config, api, store).collect()
+    assert len(model_changes(activity_log)) == 1
+
+
+@pytest.mark.asyncio
+async def test_prediction_in_flight_finishes_with_the_model_it_was_submitted_with(
+    config, api, store
+):
+    await make_monitor(config, api, store).submit()
+    config.model_id = ORG
+    monitor = make_monitor(config, api, store)
+    api.search_features.return_value = page([feature()])
+    result = await monitor.collect()
+    assert result["events_sent"] == 1
+    event = monitor.sender.send.call_args.args[0][0]
+    assert event["event_details"]["model_id"] == MODEL
+    assert store.value["model_id"] == ORG
+    api.create_prediction.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_state_saved_when_the_model_was_pinned_switches_too(config, api, store, activity_log):
+    """Older state kept the model in its identity and not on its jobs."""
+    await seed(config, api, store)
+    saved = store.value
+    saved["identity"]["model_id"] = MODEL
+    del saved["model_id"]
+    for job in saved["jobs"]:
+        del job["model_id"]
+    store.value = saved
+
+    config.model_id = ORG
+    monitor = make_monitor(config, api, store)
+    await monitor.load()
+
+    assert [job.model_id for job in monitor.state.jobs] == [MODEL]
+    assert store.value["model_id"] == ORG
+    assert len(model_changes(activity_log)) == 1
+
+
+@pytest.mark.asyncio
+async def test_unchanged_model_is_not_announced(config, api, store, activity_log):
+    await seed(config, api, store)
+    await make_monitor(config, api, store).collect()
+    assert model_changes(activity_log) == []
+    assert store.value["jobs"][0]["model_id"] == MODEL
+
+
+@pytest.mark.asyncio
+async def test_model_change_survives_a_failed_log_entry(config, api, store, activity_log):
+    await seed(config, api, store)
+    activity_log.side_effect = RuntimeError("log unavailable")
+    config.model_id = ORG
+    monitor = make_monitor(config, api, store)
+    await monitor.load()
+    assert store.value["model_id"] == ORG
 
 
 OTHER_AREA = {

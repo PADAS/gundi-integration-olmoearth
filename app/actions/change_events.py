@@ -194,7 +194,8 @@ def prepare_event(
             "prediction_result_id": job.result_id,
             "external_event_id": event_id(integration_id, job, feature),
             "feature_id": feature.id,
-            "model_id": str(config.model_id),
+            # The model the prediction ran with, which may not be today's.
+            "model_id": job.model_id or str(config.model_id),
             "first_discovered_at": now.isoformat(),
             "estimated_change_date": changed.isoformat(),
             "change_date_precision": CHANGE_DATE_PRECISION,

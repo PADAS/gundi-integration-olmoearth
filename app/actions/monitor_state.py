@@ -35,6 +35,9 @@ class Job(BaseModel):
     submitted_at: datetime
     prediction_id: str
     reference_time: str
+    # The model the prediction was submitted with. None only until load() fills it
+    # on jobs saved before the model could change.
+    model_id: Optional[str] = None
     selected_types: list[str]
     # None only until load() fills it on jobs saved before the area could change.
     area_of_interest: Optional[dict] = None
@@ -102,6 +105,9 @@ class MonitorState(BaseModel):
     # The schedule settings next_slot counts in; None on state saved before the
     # schedule could change.
     schedule: Optional[dict] = None
+    # The model new predictions are submitted with; None on state saved before
+    # the model could change, when it was part of the identity.
+    model_id: Optional[str] = None
     next_slot: int = 0
     jobs: list[Job] = Field(default_factory=list)
     sites: dict[str, SiteRecord] = Field(default_factory=dict)
@@ -109,7 +115,9 @@ class MonitorState(BaseModel):
     thumbnails: list[ThumbnailDelivery] = Field(default_factory=list)
 
 
-IDENTITY_FIELDS = {"project_id", "model_id"}
+# The model is not among them: each job keeps the model it was submitted with,
+# so a new model applies to later predictions and nothing else changes.
+IDENTITY_FIELDS = {"project_id"}
 # Changing these restarts the schedule instead of needing a new monitor.
 SCHEDULE_FIELDS = {"schedule_start", "cadence"}
 

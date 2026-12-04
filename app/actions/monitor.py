@@ -133,10 +133,15 @@ class Monitor:
         )
         if changed:
             raise IntegrationConfigurationError(
-                f"Monitor settings changed ({', '.join(changed)}). Environment, project "
-                "or model changes need a new monitor integration to preserve existing "
-                "jobs and event identity."
+                f"Monitor settings changed ({', '.join(changed)}). Environment or project "
+                "changes need a new monitor integration to preserve existing jobs and "
+                "event identity."
             )
+        model = str(self.config.model_id)
+        previous = self.state.model_id or self.state.identity.get("model_id") or model
+        for job in self.state.jobs:
+            # Jobs saved before the model could change ran with the model of then.
+            job.model_id = job.model_id or previous
         schedule = monitor_schedule(self.config)
         if raw and self.state.schedule is None:
             # State saved before the area and schedule could change pinned them in
@@ -149,6 +154,27 @@ class Monitor:
         self.state.identity = identity
         if self.state.schedule != schedule:
             self._restart_schedule(schedule)
+        self.state.model_id = model
+        if previous != model:
+            await self._switch_model(previous, model)
+
+    async def _switch_model(self, previous: str, model: str):
+        """Later predictions use the new model. Jobs already submitted keep theirs,
+        and the site records, the schedule and anything waiting to be sent stay."""
+        # Saved first, so the change is announced once and not on every run.
+        await self.save()
+        try:
+            await log_action_activity(
+                self.integration_id,
+                COLLECT_ACTION,
+                f"The LCC model changed from {previous} to {model}. Predictions already "
+                "submitted finish with the earlier model; later ones use the new one.",
+                level=LogLevel.WARNING,
+                data={"previous_model_id": previous, "model_id": model},
+            )
+        except Exception:
+            # The switch is already saved; a failed log entry must not fail the run.
+            logger.exception("Could not log the model change from %s to %s", previous, model)
 
     def _restart_schedule(self, schedule: dict):
         """Count a new or changed schedule from its first date after both yesterday and
@@ -227,6 +253,7 @@ class Monitor:
                 submitted_at=self.now,
                 prediction_id=prediction.id,
                 reference_time=reference,
+                model_id=model_id,
                 selected_types=self.config.selected_types,
                 include_thumbnails=self.config.include_thumbnails,
                 area_of_interest=area,

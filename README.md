@@ -2,7 +2,7 @@
 
 Prototype of a scheduled LCC change monitor using the public APIs on OlmoEarth Studio
 `develop`. It does **not** depend on Studio PR #3226 or a cross-result feature endpoint.
-One saved Gundi integration is one area/model monitor; create another integration for another area.
+One saved Gundi integration is one monitor of an area with a model; create another integration for another area.
 
 See the [component and workflow overview](docs/gundi-earthranger-workflow.md) for diagrams,
 application roles, credentials, and planned reusable-area support.
@@ -87,9 +87,15 @@ runs once, so saving the form again does not resend it.
 - A new schedule, or a changed first prediction date or frequency, starts from its first
   date on or after today (the next one, if a prediction was already sent today); it does
   not back-fill earlier dates.
-- Environment/project/model changes require a new monitor integration, preserving old jobs
+- Environment/project changes require a new monitor integration, preserving old jobs
   instead of silently mixing identities; the refusal names the settings that changed. The
   event type can be edited freely.
+- The model can be changed. Predictions already submitted finish with the model they were
+  submitted with, and their events carry that model's ID; later predictions use the new
+  model. The schedule, the site records and anything waiting to be sent are kept, so a site
+  the earlier model alerted on counts as seen before. The change is noted once in the
+  activity log. To run the new model before the next scheduled date, set **Extra prediction
+  on**.
 
 Every new event gets a deterministic `event_details.external_event_id`. Gundi's REST
 `source` identifies the monitor, **not** a per-event idempotency key. See the
