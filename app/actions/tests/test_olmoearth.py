@@ -1,5 +1,6 @@
 """Contracts against Studio develop and recoverable LCC monitor workflows."""
 
+import asyncio
 import copy
 import datetime as dt
 import json
@@ -15,6 +16,7 @@ from pydantic import ValidationError
 from shapely.geometry import shape
 
 from app.actions import handlers
+from app.actions.handlers import collect_was_idle
 from app.actions.configurations import (
     Cadence,
     PullEventsConfig,
@@ -26,7 +28,7 @@ from app.actions.tasked_monitor import (
     build_feature_query,
     schedule_slot,
 )
-from app.actions.tasked_state import STATE_ACTION, Job
+from app.actions.tasked_state import STATE_ACTION, Job, JobStatus
 from app.olmoearth import client
 from app.olmoearth.change_events import geohash
 from app.olmoearth.delivery import (
@@ -2551,3 +2553,46 @@ def test_status_check_is_a_button_without_settings():
     assert issubclass(CheckPredictionStatusConfig, ExecutableActionMixin)
     assert CheckPredictionStatusConfig.schema().get("required", []) == []
     assert handlers.action_check_prediction_status.action_title == "Check Prediction Status"
+
+
+@pytest.mark.asyncio
+async def test_collect_after_the_prediction_was_collected_is_quiet(config, api, store):
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page([feature()])
+    assert not collect_was_idle(await monitor.collect())
+    api.get_prediction.reset_mock()
+    later = make_monitor(config, api, store, NOW + dt.timedelta(hours=4))
+    assert collect_was_idle(await later.collect())
+    # Nothing is active, so OlmoEarth is not asked.
+    api.get_prediction.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_run_cut_off_during_updates_resumes_with_the_rest(config, api, store):
+    monitor = await seed(config, api, store)
+    api.search_features.return_value = page(spread("a", "b"))
+    monitor.sender.send.return_value = [{"object_id": "g-a"}, {"object_id": "g-b"}]
+    await monitor.collect()
+    # Test pages hold two features, so an empty page ends the first prediction.
+    api.search_features.return_value = page([])
+    await monitor.collect()
+    assert monitor.state.jobs[0].status == JobStatus.COMPLETE
+    api.search_features.return_value = page(spread("a", "b"))
+    monitor.state.jobs.append(
+        pending_job(config, "p2", name="second", reference_time="2026-10-08T00:00:00Z")
+    )
+    await monitor.save()
+    api.get_prediction.return_value = prediction("p2", result_id="r2")
+    # The runner's deadline cancels the run after the first update went through.
+    monitor.sender.update = AsyncMock(side_effect=[None, asyncio.CancelledError()])
+    with pytest.raises(asyncio.CancelledError):
+        await monitor.collect()
+    first = monitor.sender.update.call_args_list[0].args[0]
+    later = make_monitor(config, api, store, NOW + dt.timedelta(hours=4))
+    later.sender.update = AsyncMock()
+    result = await later.collect()
+    # Only the update the cut-off run did not finish is sent again.
+    (call,) = later.sender.update.call_args_list
+    assert call.args[0] != first and call.args[0] in {"g-a", "g-b"}
+    assert result["events_updated"] == 1
+    assert store.value["outbox"] is None

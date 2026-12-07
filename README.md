@@ -57,7 +57,15 @@ Neither IDs nor the OlmoEarth environment are hardcoded in the connector.
 | `list_models` | reference lookup | Model dropdown: finished fine-tuned models in a project. |
 
 Submission calls `POST /api/v1/predictions`, saves its ID, and collection polls
-`GET /api/v1/predictions/{id}` until complete. Collection reads the actual nested
+`GET /api/v1/predictions/{id}` until complete.
+
+Both scheduled actions have work only around a prediction, so a run with nothing to do
+writes no activity-log entry. For Submit LCC Predictions that is a run that submitted
+nothing (no date due, a prediction still in flight, or another run in progress). For
+Collect LCC Events it is a run that sent, updated, read and retried nothing while no
+prediction was active or OlmoEarth was still running it. These actions log no start
+entry, only a completion entry for a run that did something. Failures and warnings
+are always logged. To see where a quiet monitor stands, run **Check Prediction Status**. Collection reads the actual nested
 `result.id`, then pages `POST /api/v1/prediction-results/{result.id}/features/search`.
 The area and selected post-change labels filter features. Opening EarthRanger does not
 trigger inference: it displays events delivered through Gundi.
@@ -349,6 +357,8 @@ it afresh rather than copying old watermark state.
     - Action execution started
     - Action execution complete
     - Error occurred during action execution
+
+  A scheduled action that often has nothing to do can pass `on_start=False` and `quiet_when=<function of the result>`. Then a run the function calls idle publishes nothing, and errors are still published.
 - Optionally, add the `@webhook_activity_logger()` decorator in the webhook handler to log common events which you can later see in the portal:
     - Webhook execution started
     - Webhook execution complete

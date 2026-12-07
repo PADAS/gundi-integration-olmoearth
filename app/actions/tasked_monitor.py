@@ -720,11 +720,12 @@ class Monitor:
                 await self.save()
             if refused:
                 await self._log_set_aside(job, refused)
-        # A PATCH repeated after a crash resends the same details, so updates are
-        # saved only when one fails and once all are done.
+        # Saved after each update, so a run cut off at the runner's deadline does not
+        # leave the next run to repeat the same updates and never reach the rest.
         for update in list(box.updates):
             await self._send_update(update)
             box.updates.remove(update)
+            await self.save()
         job.offset = box.next_offset
         job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
         self.state.outbox = None
@@ -972,9 +973,11 @@ class Monitor:
         data = await self.api.render_thumbnail(item.selection["query"])
         await self.sender.attach(item.event_id, item.selection["filename"], data)
 
-    async def deliver_thumbnails(self):
+    async def deliver_thumbnails(self) -> int:
+        """Try up to four queued thumbnails; return how many were tried."""
         # Bound work per poll. Persist each completed side independently of events.
-        for item in self.state.thumbnails[:4]:
+        batch = self.state.thumbnails[:4]
+        for item in batch:
             retry = False
             try:
                 await asyncio.wait_for(self._deliver_thumbnail(item), timeout=90)
@@ -993,6 +996,7 @@ class Monitor:
             if retry:
                 self.state.thumbnails.append(item)
             await self.save()
+        return len(batch)
 
     async def collect(self) -> dict:
         self.rejected = self.updated = 0
@@ -1008,7 +1012,7 @@ class Monitor:
             while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
                 sent += await self._collect_page(job)
                 pages += 1
-        await self.deliver_thumbnails()
+        thumbnails_tried = await self.deliver_thumbnails()
         # A job the opening flush finished is no longer active, but this run worked on it.
         worked_on = job or next((j for j in self.state.jobs if j.name == pending), None)
         return {
@@ -1016,6 +1020,7 @@ class Monitor:
             "events_updated": self.updated,
             # This run only, like events_sent; the job keeps its own total.
             "events_rejected": self.rejected,
+            "thumbnails_attempted": thumbnails_tried,
             "thumbnails_pending": len(self.state.thumbnails),
             "pages_read": pages,
             "known_changes": len(self.state.alerts),
