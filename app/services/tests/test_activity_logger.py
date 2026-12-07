@@ -75,6 +75,43 @@ async def test_activity_logger_decorator(
     assert isinstance(mock_publish_event.call_args_list[1].kwargs.get("event"), IntegrationActionComplete)
 
 
+@pytest.mark.parametrize("result, published", [({"work": 0}, 0), ({"work": 1}, 1)])
+@pytest.mark.asyncio
+async def test_activity_logger_quiet_when_skips_idle_completions(
+        mocker, mock_publish_event, integration_v2, pull_observations_config, result, published
+):
+    mocker.patch("app.services.activity_logger.publish_event", mock_publish_event)
+
+    @activity_logger(on_start=False, quiet_when=lambda r: not r["work"])
+    async def action_pull_observations(integration, action_config):
+        return result
+
+    assert await action_pull_observations(
+        integration=integration_v2, action_config=pull_observations_config
+    ) == result
+    assert mock_publish_event.call_count == published
+    if published:
+        assert isinstance(mock_publish_event.call_args.kwargs["event"], IntegrationActionComplete)
+
+
+@pytest.mark.asyncio
+async def test_activity_logger_quiet_when_still_publishes_failures(
+        mocker, mock_publish_event, integration_v2, pull_observations_config
+):
+    mocker.patch("app.services.activity_logger.publish_event", mock_publish_event)
+
+    @activity_logger(on_start=False, quiet_when=lambda r: True)
+    async def action_pull_observations(integration, action_config):
+        raise IntegrationAuthError("bad token")
+
+    with pytest.raises(IntegrationAuthError):
+        await action_pull_observations(
+            integration=integration_v2, action_config=pull_observations_config
+        )
+    assert mock_publish_event.call_count == 1
+    assert isinstance(mock_publish_event.call_args.kwargs["event"], IntegrationActionFailed)
+
+
 @pytest.mark.asyncio
 async def test_webhook_activity_logger(
         mocker, mock_publish_event, integration_v2_with_webhook_generic,

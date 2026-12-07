@@ -29,8 +29,8 @@ Gundi runner credentials.
 2. Choose mining or other `post_change` labels in the multi-select, or enable **Select all
    change types**. The enum is the current LCC legend, excluding nodata and `none`; verify
    it against the selected registered model before using a different model version.
-3. Set the first prediction date and weekly/monthly/quarterly/annual frequency. Select a
-   recent start date unless you intentionally want historical catch-up. Monthly/yearly
+3. Set the first prediction date and a weekly or monthly frequency. Select a
+   recent start date unless you intentionally want historical catch-up. Monthly
    slots retain the original day, clamping to the month's last day as needed.
 4. Use a model configured to polygonize `post_change` with auxiliary properties and an
    actual ISO date field. Studio has no prediction-request vectorization flag. Raw
@@ -57,7 +57,15 @@ Neither IDs nor the OlmoEarth environment are hardcoded in the connector.
 | `list_models` | reference lookup | Model dropdown: finished fine-tuned models in a project. |
 
 Submission calls `POST /api/v1/predictions`, saves its ID, and collection polls
-`GET /api/v1/predictions/{id}` until complete. Collection reads the actual nested
+`GET /api/v1/predictions/{id}` until complete.
+
+Both scheduled actions have work only around a prediction, so a run with nothing to do
+writes no activity-log entry. For Submit LCC Predictions that is a run that submitted
+nothing (no date due, a prediction still in flight, or another run in progress). For
+Collect LCC Events it is a run that sent, updated, read and retried nothing while no
+prediction was active or OlmoEarth was still running it. These actions log no start
+entry, only a completion entry for a run that did something. Failures and warnings
+are always logged. To see where a quiet monitor stands, run **Check Prediction Status**. Collection reads the actual nested
 `result.id`, then pages `POST /api/v1/prediction-results/{result.id}/features/search`.
 The area and selected post-change labels filter features. Opening EarthRanger does not
 trigger inference: it displays events delivered through Gundi.
@@ -85,8 +93,7 @@ Collect LCC Events activity log. That the period is counted in months was read o
 refused prediction; OlmoEarth does not document the unit.
 
 Frequency does not set that
-lookbehind or imply event-date precision. Annual sampling is not a promise of exhaustive
-annual coverage. Missed slots catch up oldest first, with at most one job in flight.
+lookbehind or imply event-date precision. Missed slots catch up oldest first, with at most one job in flight.
 
 **Extra prediction on** sends one prediction on that date (or as soon as it is due),
 on top of the schedule and without moving it. Set it to today to send one now; each date
@@ -112,7 +119,7 @@ In between:
 - `event_details` fills the EarthRanger "OlmoEarth Detection" form by its field keys:
   `change_outcome`, `class_id`, `area_sq_km`, `oe_created_at`, `oe_prediction_result_id`,
   `oe_prediction_result_file_id`, and `oe_start_time`/`oe_end_time` (the change window,
-  `ts_start`/`ts_end`). The form-key mapping is `FORM_FIELDS` in `change_events.py`.
+  `ts_start`/`ts_end`). The form-key mapping is `FORM_FIELDS` in `app/olmoearth/change_events.py`.
   It is an estimate; `event_details.change_date_precision` (set in code per model) says how coarse.
 - `first_discovered_at` is when the connector found the polygon. A late-discovered change
   is retained even if its estimated date predates the last poll.
@@ -127,8 +134,8 @@ In between:
   event type can be edited freely.
 - The model can be changed. Predictions already submitted finish with the model they were
   submitted with, and their events carry that model's ID; later predictions use the new
-  model. The schedule, the site records and anything waiting to be sent are kept, so a site
-  the earlier model alerted on counts as seen before. The change is noted once, as a warning
+  model. The schedule, the alerted changes and anything waiting to be sent are kept, so a
+  change the earlier model alerted on is updated, not alerted again. The change is noted once, as a warning
   in the Collect LCC Events activity log.
   - To run the new model before the next scheduled date, set **Extra prediction on** to a
     date that has not been used for an extra prediction. It starts once the prediction in
@@ -142,26 +149,37 @@ Every new event gets a deterministic `event_details.external_event_id`. Gundi's 
 `source` identifies the monitor, **not** a per-event idempotency key. See the
 [Gundi API guide](https://support.earthranger.com/en_US/become-a-data-provider/gundi-api).
 
-Every monitored detection is sent as an event; nothing is suppressed. Each one carries a
-`site_id`, `gh7:` plus the 7-character geohash (a cell about 150 m across) of a point inside
-its polygon, and is marked by how it relates to earlier predictions:
+Each change gets one EarthRanger event. A change is one `post_change` type at one site,
+where `site_id` is `gh7:` plus the 7-character geohash (a cell about 150 m across) of a point
+inside the polygon. Every prediction looks back years, so later predictions find the same
+change again; each one replaces what the event says rather than adding an event:
 
-| `detection_kind` | When | Title |
+| Detection | What is sent | Title |
 | --- | --- | --- |
-| `new_site` | No earlier prediction reported this site | `OlmoEarth: mining (new site)` |
-| `new_change_type` | The site is known, but not with this change type | `OlmoEarth: new road (new change at known site)` |
-| `seen_before` | The site was reported with this change type before | `OlmoEarth: mining (seen before, 3 predictions)` |
+| A change no earlier prediction reported | A new event | `OlmoEarth: mining` |
+| A change an earlier prediction reported | An update to that event's `event_details` (Gundi PATCH by the event's Gundi ID) | unchanged |
+| More polygons of a change already handled in this prediction | Nothing | |
 
-EarthRanger has no filtering for these today, so the title carries the marker. The event
-details carry only `site_id` and `detection_kind`, so a future OlmoEarth site ID can replace
-`site_id` without changing anything else; first-seen dates and counts stay in the ledger.
-Detections from the same prediction never count as repeats of each other, and each
-collection run reports `detections_by_kind`. Gundi's v2 event schema has no priority
-field, so repeats cannot be colored lower.
+An update refreshes the change window, form fields, prediction IDs, viewer link
+(`olmoearth_link`, the form's OlmoEarth Link field, and `prediction_viewer_url`) and
+`last_seen_at`. It sends the whole details dict, with `external_event_id` and
+`first_discovered_at` from the first detection, so it is correct whether the destination
+merges or replaces details. Gundi updates event details only, so the polygon, title and
+event date stay as first sent. Updates are silent: they do not reopen an event a ranger
+resolved. When one prediction splits a change into several polygons in one cell, the event
+shows the first polygon only. If Gundi rejects that polygon's new event, the change's other
+polygons on the page are not sent in its place; the change goes out when a later page or
+prediction finds it again. An update that fails for a reason that may pass (no connection, a 5xx, Gundi
+not giving out the API key) is tried again on the next scheduled collection, not within
+seconds, so one short outage does not use up its attempts. After three failed runs, or
+at once for any other failure, it is dropped with a portal warning, and the event keeps
+its earlier details. An event deleted downstream (Gundi answers 404) is no longer updated
+or sent again, so a deletion stays a deletion. Each collection run reports `events_sent`,
+`events_updated` and `known_changes`.
 
 `site_id` is a stand-in until OlmoEarth assigns its own site or change-track IDs. A site
 that drifts or grows across a cell edge gets a second ID and is reported as new, and two
-unrelated changes in one cell share an ID. Nothing PATCHes a delivered EarthRanger event.
+unrelated changes in one cell share an ID.
 In the portal the area of interest is shown on a map. It can be drawn there, or imported
 from GeoJSON by pasting it or uploading a file. The map takes one polygon without holes; a
 MultiPolygon is still accepted through the API. Antimeridian-spanning AOIs are rejected. Geometry is selected by intersection, not clipped
@@ -171,10 +189,14 @@ to the AOI.
 
 Each monitor's state is one Redis value, `integration_state.<integration>.lcc_monitor_v1.no-source`,
 written through `IntegrationStateManager.set_state`: the jobs and their per-result offsets,
-the schedule position, one small record per known site (first seen, change types, number of
-predictions), and the delivery outbox. Because it is one value, every save is atomic.
-Configure durable Redis persistence/backups before a real deployment: losing it means every
-site is reported as new again.
+the schedule position, one small record per alerted change (its Gundi event ID and the last
+prediction that sent it), and the delivery outbox. Because it is one value, every save is
+atomic. Configure durable Redis persistence/backups before a real deployment: losing it
+means every change is sent as a new event again. State saved before alerts existed keeps
+its sites' changes as alerted, without event IDs, so those events are not updated. An
+outbox page saved by that version is still delivered, but its events do not claim those
+records: such an event may be a repeat of an earlier one, so it gets no updates, and
+setting it aside leaves the change counted as alerted.
 
 There is no prediction-creation or feature-time watermark: late-completing jobs remain
 tracked. A run lock (the template's `set_if_absent`, expiring a few minutes after the
@@ -208,8 +230,8 @@ back its whole page. Set-aside events are not delivered. The run result counts t
 (`events_rejected` for the run, `events_rejected_total` for the job) and warnings in the
 activity log list every one's `external_event_id` with Gundi's reason. The same list is kept
 on the job in the saved state (`set_aside`), so it survives a lost log entry. What a set-aside
-event recorded at its site is undone, so a site that only it reported is not counted as seen
-and its next detection still goes out as a new site.
+event recorded is undone, so a change that only it reported is not counted as alerted and
+its next detection still goes out as a new event.
 
 Nothing is set aside, and the page stays whole in the outbox, when the evidence does not
 point at the events themselves:
@@ -275,21 +297,31 @@ action in the Gundi environment, or this connector says so and runs nothing.
 
 ## Code layout
 
+Code every kind of monitor shares lives in `app/olmoearth/` and must not import from
+`app/actions/`. Code for one kind of monitor lives in `app/actions/`. Only tasked
+(prediction-per-slot) monitors exist today; a global monitor reading OlmoEarth's monthly
+change map will sit beside them, and the two may later become separate connectors.
+
 - `app/routers/actions.py`: shared HTTP routes for executing Gundi actions.
 - `app/actions/configurations.py`: partner form settings and validation.
-- `app/actions/client.py`: OlmoEarth HTTP requests and API payload schemas.
 - `app/actions/handlers.py`: connects Gundi actions to the monitor.
-- `app/actions/monitor.py`: submission, collection, pagination and delivery recovery.
-- `app/actions/monitor_state.py`: the persisted ledger (jobs, events, outbox) and monitor identity.
-- `app/actions/delivery.py`: one-shot Gundi delivery and acknowledgement check.
+- `app/actions/tasked_monitor.py`: submission, collection, pagination and delivery recovery;
+  turns features-search polygons into detections.
+- `app/actions/tasked_state.py`: the tasked monitor's ledger (jobs, schedule) and identity.
+- `app/olmoearth/client.py`: OlmoEarth HTTP requests and API payload schemas.
+- `app/olmoearth/detection.py`: the `Detection` every source produces, and date parsing.
+- `app/olmoearth/change_events.py`: site IDs and the EarthRanger event payload.
+- `app/olmoearth/ledger.py`: alerted changes, outbox and thumbnail records.
 - `app/actions/event_type.py`: has Gundi run the EarthRanger integration's Create Event Type
   action at each EarthRanger destination.
-- `app/actions/change_events.py`: date parsing, site IDs and event construction.
+- `app/olmoearth/delivery.py`: one-shot Gundi delivery and acknowledgement check.
+- `app/olmoearth/imagery.py`: before/after satellite thumbnail selection.
+- `app/olmoearth/geometry.py`: polygon validation.
 
 Shared runner code in `app/services` comes from the upstream action-runner template and is
 unchanged; the connector only calls its existing helpers.
 
-Event preparation works on a copy of the site records. The monitor saves the updated records
+Event preparation works on a copy of the alerted changes. The monitor saves the updated records
 in the same write as the page's outbox, which is resent until delivered (events Gundi
 rejects are the one thing taken out of it),
 and advances the page offset only after delivery. This keeps polygon logic
@@ -301,7 +333,7 @@ Run `pytest` for the full suite, or `pytest app/actions/tests/test_olmoearth.py 
 connector contracts. Tests use mocked HTTP and state; no paid predictions or Gundi events
 are created. They cover submission recovery by name, real nested result IDs, filtering,
 date validation, paging/resumption, interrupted delivery, acknowledgement checks, and
-site marking across predictions.
+creating or updating one event per change across predictions.
 
 The real-Redis monitor test runs only when `OLMOEARTH_TEST_REDIS_URL` points at a
 disposable Redis database, which it flushes; otherwise it skips. For example,
@@ -325,6 +357,8 @@ it afresh rather than copying old watermark state.
     - Action execution started
     - Action execution complete
     - Error occurred during action execution
+
+  A scheduled action that often has nothing to do can pass `on_start=False` and `quiet_when=<function of the result>`. Then a run the function calls idle publishes nothing, and errors are still published.
 - Optionally, add the `@webhook_activity_logger()` decorator in the webhook handler to log common events which you can later see in the portal:
     - Webhook execution started
     - Webhook execution complete

@@ -1,17 +1,22 @@
-"""Gundi actions for scheduling and collecting an OlmoEarth LCC monitor."""
+"""Gundi actions for scheduling and collecting an OlmoEarth LCC monitor.
+
+Only tasked monitors exist so far; this module will pick a monitor by the form's
+"How often" choice once global monitors arrive.
+"""
 
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
 from app import settings
 from app.actions.core import ReferenceDataResponse, ReferenceOption, action_title
+from app.olmoearth import client
+from app.olmoearth.delivery import GundiEventSender
 from app.services.action_scheduler import crontab_schedule
 from app.services.activity_logger import activity_logger
 from app.services.errors import IntegrationConfigurationError
 from app.services.state import IntegrationStateManager
 from app.services.utils import find_config_for_action
 
-from . import client
 from .configurations import (
     AuthenticateConfig,
     CheckPredictionStatusConfig,
@@ -21,10 +26,9 @@ from .configurations import (
     PullEventsConfig,
     SubmitPredictionsConfig,
 )
-from .delivery import GundiEventSender
 from .event_type import create_default_event_type
-from .monitor import Monitor
-from .monitor_state import STATE_ACTION
+from .tasked_monitor import Monitor
+from .tasked_state import STATE_ACTION, JobStatus
 
 state_manager = IntegrationStateManager()
 # The runner cancels every action after MAX_ACTION_EXECUTION_TIME, so a run always
@@ -123,9 +127,34 @@ async def run_monitor(
         await state_manager.delete_state(integration_id, STATE_ACTION, source_id="lock")
 
 
+# Both monitor actions run every 4 hours but have work only around a prediction:
+# a run that found nothing to do logs nothing, so the activity log shows the runs
+# that submitted, collected or failed. Their start is not logged either, so a quiet
+# run leaves no entry without an end.
+IDLE_SUBMIT_STATUSES = {"already_running", "not_due", "waiting_for_existing_prediction"}
+IDLE_COLLECT_COUNTS = (
+    "events_sent", "events_updated", "events_rejected", "pages_read", "thumbnails_attempted"
+)
+
+
+def submit_was_idle(result: dict) -> bool:
+    return result.get("status") in IDLE_SUBMIT_STATUSES
+
+
+def collect_was_idle(result: dict) -> bool:
+    """Nothing sent, read or tried, and no prediction finished or failed: either no
+    prediction is active, or OlmoEarth is still running it."""
+    if result.get("status") == "already_running":
+        return True
+    job = result.get("job")
+    return not any(result.get(count) for count in IDLE_COLLECT_COUNTS) and (
+        job is None or job["status"] == JobStatus.PENDING.value
+    )
+
+
 @action_title("Submit LCC Predictions")
 @crontab_schedule("0 */4 * * *")
-@activity_logger()
+@activity_logger(on_start=False, quiet_when=submit_was_idle)
 async def action_submit_predictions(
     integration, action_config: SubmitPredictionsConfig
 ) -> dict:
@@ -134,7 +163,7 @@ async def action_submit_predictions(
 
 @action_title("Collect LCC Events")
 @crontab_schedule("15 */4 * * *")
-@activity_logger()
+@activity_logger(on_start=False, quiet_when=collect_was_idle)
 async def action_pull_events(integration, action_config: PullEventsConfig) -> dict:
     return await run_monitor(integration, action_config, Monitor.collect)
 

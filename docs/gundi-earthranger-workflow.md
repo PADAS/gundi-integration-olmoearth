@@ -40,11 +40,11 @@ These are logical responsibilities, not a verified deployment inventory. Gundi i
 ## One monitoring cycle
 
 1. Save one Gundi integration for one area, monitored with one model at a time. Configure the OlmoEarth base URL and token, project, model, area geometry, selected `post_change` labels and cadence.
-2. Gundi triggers Submit LCC Predictions every four hours when enabled. The runner checks whether an extra prediction date or the selected weekly/monthly/quarterly/annual slot is due. Scheduled submission defaults off.
+2. Gundi triggers Submit LCC Predictions every four hours when enabled. The runner checks whether an extra prediction date or the selected weekly or monthly slot is due. Scheduled submission defaults off. A run that submits nothing, and a collection run with nothing to send, read or retry, writes no activity-log entry.
 3. Search for the slot's unique prediction name; adopt a single match, otherwise call `POST /api/v1/predictions` once. Record the job (name, prediction ID, reference time, selected classes) only once a prediction ID is in hand, so a lost response is recovered by name on the next run and any failure leaves the slot due. Use a model already configured for vectorization; there is no request-level vectorization flag.
 4. Collect LCC Events polls `GET /api/v1/predictions/{id}`. Once complete, read the nested `result.id`.
 5. Search `POST /api/v1/prediction-results/{result_id}/features/search` with AOI and class filters. Read date properties from the returned polygons and apply any fixed `changes_since` cutoff locally.
-6. For each page, build an event for every monitored detection, marked by its site (`new_site`, `new_change_type` or `seen_before`), and save the updated site records together with the page's outbox. Post the batch to Gundi; once every event is acknowledged, advance the page checkpoint. If the post fails, the same batch is sent again on the next run (at-least-once delivery). If Gundi names no more than half of the batch as events it will not accept, the rest is sent once more; when Gundi accepts it, the named events are set aside with a warning in the activity log. In every other case the whole batch stays in the outbox.
+6. For each page, build an event for every monitored detection and key it by change (`site_id` and change type). A change not alerted before becomes a new event; a change an earlier prediction alerted becomes an update to that event; further polygons of a change already handled in this prediction send nothing. Save the alert records together with the page's outbox. Post the new events to Gundi and keep each one's Gundi ID from the acknowledgement, then PATCH each update, saving after each one so a run cut off at the runner's deadline resumes with the rest; once all are done, advance the page checkpoint. If the post fails, the same batch is sent again on the next run (at-least-once delivery). If Gundi names no more than half of the new events as ones it will not accept, the rest is sent once more; when Gundi accepts it, the named events are set aside with a warning in the activity log, and their changes are no longer counted as alerted. In every other case the whole batch stays in the outbox.
    Each event carries the detection polygon as a GeoJSON Feature in `geometry` and no point `location`, so the EarthRanger event type must use polygon geometry.
 7. Gundi routes events to EarthRanger. An ingestion receipt does not prove final destination delivery; verify that separately.
 
@@ -58,7 +58,7 @@ The polygon comes from `post_change`; the change date is an auxiliary property o
 - `first_discovered_at`: when the connector found the detection.
 - `changes_since`: optional fixed cutoff; never advances as a polling watermark.
 
-A late-finishing prediction can therefore report an older change. Every detection is sent; none are suppressed. Each event carries a `site_id` (`gh7:` plus the geohash cell, about 150 m, containing the polygon) and a title marking it as a new site, a new change type at a known site, or seen before, because EarthRanger cannot filter on event details today. This lets a site's progression (cleared, then mined, then a road) arrive as separate alerts that share a `site_id`. The grid cell is a stand-in for site or change tracking on OlmoEarth's roadmap: a site that crosses a cell edge is reported as new, and unrelated changes in one cell share an ID. Updating or reversing an already delivered EarthRanger event is not implemented.
+A late-finishing prediction can therefore report an older change. Each prediction looks back years, so later predictions find the same changes again. Each change (one change type at one `site_id`, the geohash cell of about 150 m containing the polygon) has one EarthRanger event: the first prediction to find it creates the event, and later ones update its details with the newer detection (`last_seen_at`, change window, prediction IDs, viewer link). The polygon, title and event date stay as first sent, since Gundi updates event details only. A site's progression (cleared, then mined, then a road) arrives as separate events that share a `site_id`. The grid cell is a stand-in for site or change tracking on OlmoEarth's roadmap: a site that crosses a cell edge is reported as new, and unrelated changes in one cell share an ID. A change a later prediction no longer finds keeps its event; resolving it is not implemented.
 
 ## State and delivery
 
@@ -68,19 +68,20 @@ Each monitor's state is one value in the runner's Redis, `integration_state.<int
 flowchart LR
     subgraph Ledger["Ledger value for one monitor"]
         Jobs["jobs: prediction, offset, status, selected classes"]
-        Sites["sites: site_id to first seen, change types, predictions"]
-        Outbox["outbox: one page's events"]
+        Alerts["alerts: site and change type to Gundi event ID, last prediction"]
+        Outbox["outbox: one page's new events and updates"]
     end
-    Page[Feature page] --> Mark[Mark each detection by site]
-    Sites --> Mark
-    Mark -->|updated site records, saved with the outbox| Sites
-    Mark -->|every detection| Outbox
-    Outbox -->|after Gundi acknowledges: offset advances| Jobs
+    Page[Feature page] --> Route[Key each detection by change]
+    Alerts --> Route
+    Route -->|alert records, saved with the outbox| Alerts
+    Route -->|new changes and updates| Outbox
+    Outbox -->|Gundi event IDs from acknowledgements| Alerts
+    Outbox -->|after Gundi accepts all: offset advances| Jobs
 ```
 
 The outbox holds one page at a time. Delivery is at least once: a failed or unacknowledged post leaves the page in the outbox, and the next run sends the same batch again before reading anything new. A rare duplicate keeps its `external_event_id`, so it can be recognized in EarthRanger. The one exception to resending is an event Gundi explicitly rejects while accepting the others on its page, when no more than half of the page is rejected and the job has set aside no more than 20 events in all: it is removed from the page, recorded on the job and reported in the activity log, so it cannot hold the page back.
 
-A page with nothing to send skips straight to the commit. Search is limited to the 10,000-feature window; reaching it marks the job `needs_export` without blocking later runs. A raster-only result, a changed result ID, a malformed detection, a prediction deleted in OlmoEarth, or one still unfinished 3 days after submission fails that job, and the next scheduled submission proceeds. Every stopped job (failed, cancelled, timed out or `needs_export`) also logs a warning in the portal's activity log. Redis needs durable storage/backups for live use: losing the ledger means every site is reported as new again.
+A page with nothing to send skips straight to the commit. Search is limited to the 10,000-feature window; reaching it marks the job `needs_export` without blocking later runs. A raster-only result, a changed result ID, a malformed detection, a prediction deleted in OlmoEarth, or one still unfinished 3 days after submission fails that job, and the next scheduled submission proceeds. Every stopped job (failed, cancelled, timed out or `needs_export`) also logs a warning in the portal's activity log. Redis needs durable storage/backups for live use: losing the ledger means every change is sent as a new event again.
 
 ## Reusable areas — agreed next step, not implemented
 
@@ -105,13 +106,15 @@ Do not put real secrets in notes or committed examples. An EarthRanger admin log
 
 | File | Responsibility |
 | --- | --- |
-| `configurations.py` | Form fields and validation |
-| `handlers.py` | Gundi action wiring |
-| `client.py` | OlmoEarth HTTP calls and API schemas |
-| `monitor.py` | Submission, polling, pagination and recovery |
-| `monitor_state.py` | Ledger models (jobs, site records, outbox) and monitor identity |
-| `delivery.py` | One-shot Gundi posting and acknowledgement check |
-| `change_events.py` | Dates, site IDs and event payloads |
+| `actions/configurations.py` | Form fields and validation |
+| `actions/handlers.py` | Gundi action wiring |
+| `actions/tasked_monitor.py` | Submission, polling, pagination and recovery; features to detections |
+| `actions/tasked_state.py` | Tasked ledger models (jobs, schedule) and monitor identity |
+| `olmoearth/client.py` | OlmoEarth HTTP calls and API schemas |
+| `olmoearth/detection.py` | The source-independent `Detection` and change dates |
+| `olmoearth/change_events.py` | Site IDs and event payloads |
+| `olmoearth/ledger.py` | Alerted changes (by site and change type), outbox and thumbnail records |
+| `olmoearth/delivery.py` | One-shot Gundi posting and acknowledgement check |
 | Shared `routers/actions.py` | Runner HTTP action endpoints |
 | Shared services | Gundi authentication/configuration, Redis and ingestion |
 
@@ -121,7 +124,7 @@ The implementation is on `olmoearth-integration` in PR #2, based on the fork's `
 
 ## Pilot completion criteria
 
-Use one small mining AOI. Confirm credentials and date semantics; register/deploy the runner with Redis; configure the Gundi route and EarthRanger event type; submit a real prediction; inspect its polygons; collect; verify geometry, date and fields in EarthRanger. Run a second reference date to inspect how repeats are marked and how many arrive. Only then enable recurring submission and validate cost, recovery and multiple cycles. Studio viewer links/thumbnails, destination updates, large-result export and real site/change tracking from OlmoEarth remain follow-up work.
+Use one small mining AOI. Confirm credentials and date semantics; register/deploy the runner with Redis; configure the Gundi route and EarthRanger event type; submit a real prediction; inspect its polygons; collect; verify geometry, date and fields in EarthRanger. Run a second reference date and check that repeats update their first event rather than adding new ones. Only then enable recurring submission and validate cost, recovery and multiple cycles. Studio viewer links/thumbnails, destination updates, large-result export and real site/change tracking from OlmoEarth remain follow-up work.
 
 ## Public viewer links (November 18, 2026)
 
@@ -142,15 +145,15 @@ retrying collection re-reads the config and does not duplicate associations.
 If there have been at least 10 such failures over at least 40 hours, or on any
 other error (a private or missing viewer, a token without permission, an
 unexpected response), the connector logs a warning and sends the prediction's
-events without `prediction_viewer_url`. The viewer is optional; the detections
+events without a viewer link. The viewer is optional; the detections
 are not.
 Runner updates to the same viewer are serialized through Redis. Studio's current
 API has no compare-and-swap protection, so manual edits or other clients must not
 update that viewer concurrently with collection.
 
 Events retain `prediction_id`, `prediction_result_id`,
-`oe_prediction_result_id`, and `oe_prediction_result_file_id`, and add
-`prediction_viewer_url`. The URL points to
+`oe_prediction_result_id`, and `oe_prediction_result_file_id`, and add the
+viewer link as both `olmoearth_link` and `prediction_viewer_url`. The URL points to
 `https://olmoearth.allenai.org/viewer/{viewer_config_id}?color_by=post_change&prediction_ids={prediction_id}`
 with a map hash centered on the event polygon. The Studio prediction ID is supplied
 using the canonical `prediction_ids` parameter supported by the published viewer
@@ -162,11 +165,11 @@ imagery defaults on for signed-in users and remains off for signed-out visitors;
 the connector leaves that parameter unset. It does not select an individual feature. This link
 host is production, so configure this option only against production Studio.
 
-The destination event-type form is managed outside this repository. Map
-`event_details.prediction_viewer_url` through Gundi to a URL/link field labeled
-“View OlmoEarth prediction” in that form. If the form supports separate link text
-and URL, show `prediction_id` as the text and use `prediction_viewer_url` as the
-href. Do not replace the raw result/file IDs with URLs: they identify different
+The default event type (Create EarthRanger Event Type) shows the link in its
+**OlmoEarth Link** field, `olmoearth_link`. An event type set up by hand before that
+can map `event_details.prediction_viewer_url`, which carries the same URL, to a
+URL/link field instead. An update from a prediction without a viewer clears both
+(`olmoearth_link` to `""`, the form field's default). Do not replace the raw result/file IDs with URLs: they identify different
 objects and remain useful for debugging. Verify the destination's actual link
 widget and mapping before deploying. This change does not modify the live form,
 viewer, or already-delivered events.

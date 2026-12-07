@@ -132,6 +132,15 @@ class GundiEventSender:
             )
         return response
 
+    async def update(self, event_id: str, changes: dict) -> None:
+        """PATCH one event once; raise unless Gundi accepted it."""
+        # The client raises on an HTTP error; the body only matters if it reports one.
+        response = await (await self._gundi()).update_event(event_id=event_id, data=changes)
+        if isinstance(response, dict) and response.get("errors"):
+            raise GundiDeliveryError(
+                f"Gundi did not accept the update to event {event_id}."
+            )
+
     async def attach(self, event_id: str, filename: str, data: bytes) -> None:
         response = await (await self._gundi()).post_event_attachments(
             event_id=event_id, attachments=[(filename, data)]
