@@ -108,10 +108,17 @@ losing the old one's history.
 - The result says what was forgotten. A prediction still in flight keeps running in
   OlmoEarth, but nothing collects its result.
 - Events already in EarthRanger stay there. The monitor no longer knows about them, so a
-  change it alerted on before is sent again as a new event when a later prediction finds it.
-- A prediction date the monitor already used in the same project is picked up again by
-  its name, not submitted a second time.
-- The schedule counts from the first prediction date on or after today.
+  change it alerted on before is sent again as a new event when a prediction submitted
+  after the reset finds it.
+- Every prediction after a reset is a new one. Its name carries how often the monitor was
+  reset (`gundi:<integration id>:r1:<date>`), so the monitor never picks up, by name, a
+  prediction from before the reset and sends its events a second time.
+- The schedule counts from the first prediction date on or after today. A date that
+  already ran before the reset, today's or the **Extra prediction on** date, runs again.
+  The result carries a warning when **Extra prediction on** is still set to today or an
+  earlier date; clear the field first if a prediction for that date is not wanted.
+- The confirmation holds for the rest of the day in UTC, so the action can be run again
+  that day and resets again.
 
 ## Watching a prediction
 

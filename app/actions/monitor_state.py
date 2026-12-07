@@ -10,6 +10,9 @@ from pydantic import BaseModel, Field, root_validator
 from .configurations import PullEventsConfig
 
 STATE_ACTION = "lcc_monitor_v1"
+# Where Reset Monitor keeps how many times the monitor was reset, apart from the
+# ledger it removes.
+RESET_SOURCE = "reset"
 
 
 class JobStatus(str, Enum):
@@ -112,6 +115,10 @@ class MonitorState(BaseModel):
     # model; cleared once the entry is written.
     model_change: Optional[dict] = None
     next_slot: int = 0
+    # How many times the monitor had been reset when this ledger began. It is part
+    # of each prediction's name, so a monitor never picks up, by name, a prediction
+    # it submitted before a reset.
+    generation: int = 0
     jobs: list[Job] = Field(default_factory=list)
     sites: dict[str, SiteRecord] = Field(default_factory=dict)
     outbox: Optional[Outbox] = None

@@ -179,10 +179,12 @@ async def action_reset_monitor(integration, action_config: ResetMonitorConfig) -
     For a monitor whose project was changed, or a test monitor to start over. It
     needs no monitor settings and no OlmoEarth token: it only removes what is saved.
     """
-    if action_config.confirm_on != datetime.now(timezone.utc).date():
+    now = datetime.now(timezone.utc)
+    if action_config.confirm_on != now.date():
         raise IntegrationConfigurationError(
             "Reset Monitor was not confirmed. Set \"Confirm with today's date (UTC)\" "
-            "to today's date and run it again. Nothing was changed."
+            f"to today's date, which is {now.date().isoformat()} in UTC, and run it "
+            "again. Nothing was changed."
         )
     integration_id = str(integration.id)
     # The same lock as the other actions: a run in progress would write the state
@@ -192,6 +194,22 @@ async def action_reset_monitor(integration, action_config: ResetMonitorConfig) -
     ):
         return {"status": "already_running"}
     try:
-        return await reset_monitor(state_manager, integration_id)
+        result = await reset_monitor(state_manager, integration_id, now)
     finally:
         await state_manager.delete_state(integration_id, STATE_ACTION, source_id="lock")
+    extra = _saved_extra_date(integration)
+    if result["status"] == "reset" and extra and extra <= now.date().isoformat():
+        result["warning"] = (
+            f"\"Extra prediction on\" is still set to {extra}. The monitor no longer "
+            "knows that date has run, so the next Submit LCC Predictions run sends a "
+            "new prediction for it. Clear the field first if that is not wanted."
+        )
+    return result
+
+
+def _saved_extra_date(integration) -> str:
+    """The monitor's Extra prediction on date as saved, or "". Read without
+    validating the settings: a reset has to work when they are incomplete."""
+    saved = find_config_for_action(getattr(integration, "configurations", None) or [], "pull_events")
+    value = (getattr(saved, "data", None) or {}).get("extra_prediction_on")
+    return value if isinstance(value, str) else ""
