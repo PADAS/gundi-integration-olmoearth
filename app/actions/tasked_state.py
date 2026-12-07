@@ -1,4 +1,4 @@
-"""The monitor's persisted ledger and the identity that keeps configurations isolated."""
+"""A tasked monitor's persisted ledger and the identity that keeps configurations isolated."""
 
 import json
 from datetime import date, datetime
@@ -6,6 +6,8 @@ from enum import Enum
 from typing import Optional
 
 from pydantic import BaseModel, Field, root_validator
+
+from app.olmoearth.ledger import AlertRecord, Outbox, ThumbnailDelivery, alert_key
 
 from .configurations import PullEventsConfig
 
@@ -72,37 +74,6 @@ class Job(BaseModel):
         return values
 
 
-class SiteRecord(BaseModel):
-    """What has been alerted at one site (a ``site_id`` cell) across predictions."""
-
-    first_seen_at: datetime
-    last_prediction_id: str
-    # Each change type seen at the site, with the prediction that first reported it.
-    change_types: dict[str, str] = Field(default_factory=dict)
-    predictions: int = 1
-
-
-class Outbox(BaseModel):
-    """One page's delivery; the job's offset advances only once Gundi accepts it."""
-
-    job_name: str
-    events: list[dict]
-    next_offset: int
-    complete: bool
-    # The record of each site this page's events touch, as it was before the page
-    # (None for a site the page added), so an event set aside can be taken back
-    # out of the site records. None on an outbox saved before this was kept.
-    sites_before: Optional[dict[str, Optional[SiteRecord]]] = None
-
-
-class ThumbnailDelivery(BaseModel):
-    event_id: str
-    event: dict
-    side: str
-    attempts: int = 0
-    selection: Optional[dict] = None
-
-
 class MonitorState(BaseModel):
     identity: dict
     # The schedule settings next_slot counts in; None on state saved before the
@@ -120,9 +91,27 @@ class MonitorState(BaseModel):
     # it submitted before a reset.
     generation: int = 0
     jobs: list[Job] = Field(default_factory=list)
-    sites: dict[str, SiteRecord] = Field(default_factory=dict)
+    # Alerted changes by alert_key (site and change type).
+    alerts: dict[str, AlertRecord] = Field(default_factory=dict)
     outbox: Optional[Outbox] = None
     thumbnails: list[ThumbnailDelivery] = Field(default_factory=list)
+
+    @root_validator(pre=True)
+    def _alerts_from_site_records(cls, values):
+        """State saved before alerts kept one record per site, listing its change
+        types. Those changes stay alerted; their event IDs were never kept, so later
+        runs leave those events as they are."""
+        sites = values.pop("sites", None)
+        if sites and not values.get("alerts"):
+            values["alerts"] = {
+                alert_key(site, change_type): {
+                    "first_sent_at": record["first_seen_at"],
+                    "last_run_id": record["last_prediction_id"],
+                }
+                for site, record in sites.items()
+                for change_type in record.get("change_types", {})
+            }
+        return values
 
 
 # The model is not among them: each job keeps the model it was submitted with,

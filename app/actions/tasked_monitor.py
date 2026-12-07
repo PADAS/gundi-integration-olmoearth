@@ -1,24 +1,17 @@
-"""Orchestrate prediction submission, result collection, and recoverable delivery."""
+"""A tasked (sub-monthly) monitor: submit predictions, collect their results, deliver.
+
+It reads detections from the features search of each prediction's vector result.
+"""
 
 import asyncio
 import calendar
 import logging
-from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional, Union
 
-from app.services.activity_logger import LogLevel, log_action_activity
-from app.services.errors import (
-    IntegrationConnectionError,
-    IntegrationBadResponseError,
-    IntegrationConfigurationError,
-    IntegrationError,
-)
-from app.services.retry_policies import is_retryable_failure
-from app.services.state import IntegrationStateManager
-
-from .change_events import InvalidFeatureError, classify, observe, prepare_event
-from .client import (
+from app.olmoearth.change_events import EventContext, event_alert_key, plan_events
+from app.olmoearth.client import (
+    Feature,
     FeatureSearchRequest,
     KeywordFilter,
     OlmoEarthClient,
@@ -28,18 +21,34 @@ from .client import (
     StringFilter,
     is_transient,
 )
+from app.olmoearth.delivery import GundiDeliveryError, GundiEventSender, GundiRejectedEvents
+from app.olmoearth.detection import (
+    CHANGE_DATE_PROPERTY,
+    Detection,
+    InvalidDetectionError,
+    parse_change_date,
+)
+from app.olmoearth.imagery import select_thumbnail
+from app.olmoearth.ledger import AlertRecord, EventUpdate, Outbox, ThumbnailDelivery
+from app.services.activity_logger import LogLevel, log_action_activity
+from app.services.errors import (
+    IntegrationConnectionError,
+    IntegrationBadResponseError,
+    IntegrationConfigurationError,
+    IntegrationError,
+    source_status_code,
+)
+from app.services.retry_policies import is_retryable_failure
+from app.services.state import IntegrationStateManager
+
 from .configurations import MAX_IMAGERY_LAG_DAYS, Cadence, PullEventsConfig
-from .delivery import GundiDeliveryError, GundiEventSender, GundiRejectedEvents
-from .imagery import select_thumbnail
-from .monitor_state import (
+from .tasked_state import (
     ACTIVE_JOB_STATUSES,
     RESET_SOURCE,
     STATE_ACTION,
     Job,
     JobStatus,
     MonitorState,
-    Outbox,
-    ThumbnailDelivery,
     monitor_identity,
     monitor_schedule,
 )
@@ -59,6 +68,10 @@ MAX_PREDICTION_WAIT = timedelta(days=3)
 # integration, let it pass with one attempt made.
 VIEWER_PUBLISH_WAIT = timedelta(hours=40)
 VIEWER_PUBLISH_ATTEMPTS = 10
+# Runs in which one event's update may fail transiently before it is dropped; a
+# permanent failure drops it at once. The event stays as an earlier run left it. A
+# 404 means the event was deleted: its change is no longer updated.
+UPDATE_ATTEMPTS = 3
 # A job sets aside at most this many events Gundi rejected. Past it the rejections
 # are no longer a few odd events, so the page is held instead.
 MAX_SET_ASIDE_PER_JOB = 20
@@ -77,10 +90,8 @@ def schedule_slot(config: PullEventsConfig, index: int) -> date:
     anchor = config.schedule_start
     if config.cadence == Cadence.WEEKLY:
         return anchor + timedelta(weeks=index)
-    months = {Cadence.MONTHLY: 1, Cadence.QUARTERLY: 3, Cadence.ANNUAL: 12}[
-        config.cadence
-    ] * index
-    return add_months(anchor, months)
+    # Monthly slots keep the anchor's day, clamped to each month's last day.
+    return add_months(anchor, index)
 
 
 def add_months(day: date, months: int) -> date:
@@ -143,8 +154,9 @@ async def reset_monitor(
             "predictions_in_flight": [
                 job.prediction_id for job in state.jobs if job.status in ACTIVE_JOB_STATUSES
             ],
-            "sites_alerted": len(state.sites),
+            "changes_alerted": len(state.alerts),
             "events_waiting": len(state.outbox.events) if state.outbox else 0,
+            "updates_waiting": len(state.outbox.updates) if state.outbox else 0,
             "thumbnails_waiting": len(state.thumbnails),
         }
     except ValueError:
@@ -167,6 +179,60 @@ async def reset_monitor(
     }
 
 
+def detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
+    """The detection a feature holds if the job monitors it, else None.
+
+    Raises InvalidDetectionError if a monitored feature has no usable date, ID or
+    geometry.
+    """
+    props = feature.properties.model_properties()
+    change_type = props.get("post_change")
+    if change_type not in job.selected_types:
+        return None
+    changed = parse_change_date(props.get(CHANGE_DATE_PROPERTY))
+    if job.changes_since and changed < job.changes_since:
+        return None
+    if feature.id is None or feature.geometry is None:
+        raise InvalidDetectionError(
+            f"Detection {feature.id} has no stable feature ID or polygon geometry."
+        )
+    return Detection(
+        id=feature.id,
+        geometry=feature.geometry.dict(exclude_none=True),
+        change_type=change_type,
+        changed_on=changed,
+        properties=feature.properties.dict(exclude_none=True),
+    )
+
+
+def acknowledged_id(ack) -> Optional[str]:
+    """The Gundi event ID in one acknowledgement, if it has one."""
+    event_id = ack.get("object_id") if isinstance(ack, dict) else None
+    return event_id if isinstance(event_id, str) and event_id else None
+
+
+def event_context(
+    job: Job, config: PullEventsConfig, integration_id: str, now: datetime, base_url: str
+) -> EventContext:
+    viewer_url = None
+    if job.viewer_config_id:
+        viewer_url = (
+            f"{base_url}/viewer/{job.viewer_config_id}?color_by=post_change"
+            f"&prediction_ids={job.prediction_id}"
+        )
+    return EventContext(
+        integration_id=integration_id,
+        now=now,
+        event_type=config.event_type,
+        # The model the prediction ran with, which may not be today's.
+        model_id=job.model_id or str(config.model_id),
+        run_id=job.prediction_id,
+        result_id=job.result_id,
+        reference_time=job.reference_time,
+        viewer_url=viewer_url,
+    )
+
+
 class Monitor:
     def __init__(
         self,
@@ -184,6 +250,8 @@ class Monitor:
         self.sender = sender
         self.now = now.astimezone(timezone.utc)
         self.state: MonitorState
+        # Events this run updated, for the run summary.
+        self.updated = 0
         # Events this run set aside because Gundi rejected them.
         self.rejected = 0
         # What OlmoEarth said about the active prediction when this run asked.
@@ -230,7 +298,7 @@ class Monitor:
         self.state.model_id = model
         if previous != model:
             # Later predictions use the new model. Jobs already submitted keep theirs,
-            # and the site records, the schedule and anything waiting to be sent stay.
+            # and the alerted changes, the schedule and anything waiting to be sent stay.
             # A change back before the first one was noted is noted from the start.
             earlier = (self.state.model_change or {}).get("previous", previous)
             self.state.model_change = (
@@ -531,8 +599,8 @@ class Monitor:
         """Queue a before and an after attachment for each event Gundi gave an ID."""
         missing = 0
         for event, ack in zip(events, acknowledgements):
-            event_id = ack.get("object_id")
-            if not isinstance(event_id, str) or not event_id:
+            event_id = acknowledged_id(ack)
+            if not event_id:
                 missing += 1
                 continue
             # Keep only what scene selection reads; the full event is already delivered.
@@ -649,55 +717,51 @@ class Monitor:
             }
             for index, reason in sorted(rejected.items())
         ]
-        self._take_out_of_sites(box, job, [box.events[index] for index in rejected], kept)
+        self._take_out_of_alerts([box.events[index] for index in rejected])
         box.events = kept
         return acknowledgements, refused
 
-    def _take_out_of_sites(
-        self, box: Outbox, job: Job, dropped: list[dict], kept: list[dict]
-    ) -> None:
-        """Undo what the dropped events recorded at their sites.
+    def _own_alert(self, event: dict) -> Optional[AlertRecord]:
+        """The alert record this event created, or None.
 
-        The page's site records were saved as if every event would be delivered.
-        A site that only a dropped event reported must not count as alerted, or its
-        next detection goes out as seen before. Each affected site goes back to its
-        record from before the page, and the page's kept events are counted again.
+        A record keeps the external_event_id of the event that created it. An event
+        from an outbox saved before alerts were kept can share its key with a record
+        migrated from the site records, which may stand for an earlier event (it
+        could be a repeat, or one of several polygons of the change); it is left as
+        it is.
         """
-        if box.sites_before is None:
-            return
-        for site in {event["event_details"]["site_id"] for event in dropped}:
-            if site not in box.sites_before:
-                continue
-            before = box.sites_before[site]
-            if before is None:
-                self.state.sites.pop(site, None)
-            else:
-                self.state.sites[site] = before.copy(deep=True)
-            for event in kept:
-                details = event["event_details"]
-                if details["site_id"] == site:
-                    observe(
-                        self.state.sites,
-                        site,
-                        details["post_change"],
-                        job,
-                        datetime.fromisoformat(details["first_discovered_at"]),
-                    )
+        alert = self.state.alerts.get(event_alert_key(event))
+        event_id = event.get("event_details", {}).get("external_event_id")
+        if alert and event_id and alert.external_event_id == event_id:
+            return alert
+        return None
+
+    def _take_out_of_alerts(self, dropped: list[dict]) -> None:
+        """Forget the changes that only dropped events alerted.
+
+        Each new event's alert record was saved as if the event would be delivered.
+        Without an event behind it, the record would make later runs treat the
+        change as alerted and never send it.
+        """
+        for event in dropped:
+            if self._own_alert(event):
+                self.state.alerts.pop(event_alert_key(event))
 
     async def flush_outbox(self) -> list[dict]:
-        """Deliver and commit the pending page, if any; return the events it sent.
+        """Deliver and commit the pending page, if any; return the events it created.
 
         Delivery is at least once: if the POST fails, or its response is lost, the
         page stays in the outbox and is sent again on the next run. Each event keeps
         its external_event_id, so a rare duplicate is recognizable. The one thing
         ever taken out of a page is events Gundi names as rejected, no more than
         half of the page, once it has accepted the others (see
-        _send_without_rejected).
+        _send_without_rejected). Updates go out one at a time after the new events.
         """
         box = self.state.outbox
         if box is None:
             return []
         job = next(j for j in self.state.jobs if j.name == box.job_name)
+        created: list[dict] = []
         refused: list[dict] = []
         if box.events:
             try:
@@ -706,20 +770,85 @@ class Monitor:
                 acknowledgements, refused = await self._send_without_rejected(
                     box, job, exc.rejected
                 )
+            created = box.events
+            # Keep each new event's Gundi ID, so later runs can update it. An event
+            # without its own alert record (saved by an older version) is not
+            # tracked: a crash here would resend a batch Gundi already accepted.
+            for event, ack in zip(created, acknowledgements):
+                alert = self._own_alert(event)
+                if alert and (event_id := acknowledged_id(ack)):
+                    alert.gundi_event_id = event_id
             if job.include_thumbnails:
-                await self._queue_thumbnails(box.events, acknowledgements)
-        # Recorded on the job in the same save as the commit, so the events stay
-        # named even if the log entry below is never written.
-        job.set_aside += refused
-        self.rejected += len(refused)
+                await self._queue_thumbnails(created, acknowledgements)
+            box.events = []
+            # Recorded on the job in the same save as the delivery, never before it,
+            # so the events stay named even if the log entry is never written.
+            job.set_aside += refused
+            self.rejected += len(refused)
+            if box.updates or refused:
+                # Before the updates, so a failed update never resends the new events
+                # or sets the same events aside twice.
+                await self.save()
+            if refused:
+                await self._log_set_aside(job, refused)
+        # Saved after each update, so a run cut off at the runner's deadline does not
+        # leave the next run to repeat the same updates and never reach the rest.
+        for update in list(box.updates):
+            await self._send_update(update)
+            box.updates.remove(update)
+            await self.save()
         job.offset = box.next_offset
         job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
         self.state.outbox = None
-        # The set-aside is saved with the page's commit, never before it.
         await self.save()
-        if refused:
-            await self._log_set_aside(job, refused)
-        return box.events
+        return created
+
+    async def _send_update(self, update: EventUpdate) -> None:
+        try:
+            await self.sender.update(update.event_id, update.changes)
+        except Exception as exc:
+            update.attempts += 1
+            if source_status_code(exc) == 404:
+                await self._forget_deleted_event(update.event_id)
+                return
+            if is_retryable_failure(exc) and update.attempts < UPDATE_ATTEMPTS:
+                await self.save()
+                # Not left for the runner to redeliver within seconds, which would
+                # spend every attempt in one outage: the next scheduled run retries.
+                raise GundiDeliveryError(
+                    f"Could not update event {update.event_id} ({exc}); the next "
+                    "collection tries again."
+                ) from exc
+            await self._warn(
+                f"Could not update event {update.event_id} after {update.attempts} "
+                f"attempts ({exc}); it keeps its earlier details."
+            )
+            return
+        self.updated += 1
+
+    async def _forget_deleted_event(self, event_id: str) -> None:
+        """Stop updating an event that no longer exists downstream.
+
+        Its change stays alerted and is not sent again: someone deleted the event,
+        and sending it again would undo that.
+        """
+        for alert in self.state.alerts.values():
+            if alert.gundi_event_id == event_id:
+                alert.gundi_event_id = None
+        await self._warn(
+            f"Event {event_id} no longer exists, so its change is no longer updated "
+            "or sent again."
+        )
+
+    async def _warn(self, message: str) -> None:
+        """A warning in the activity log that cannot fail the run: the update it
+        reports is already settled, and a failed write would block the page."""
+        try:
+            await log_action_activity(
+                self.integration_id, COLLECT_ACTION, message, level=LogLevel.WARNING
+            )
+        except Exception:
+            logger.exception("Could not log: %s", message)
 
     async def _stop_job(self, job: Job, status: JobStatus, error: str):
         job.status = status
@@ -866,45 +995,35 @@ class Monitor:
                 "Result exceeds the feature search window; use a smaller AOI or export.",
             )
             return []
-        # A working copy: an invalid page leaves the committed site records untouched.
-        sites = {site: record.copy(deep=True) for site, record in self.state.sites.items()}
+        # A working copy: an invalid page leaves the committed alerts untouched.
+        alerts = {key: record.copy(deep=True) for key, record in self.state.alerts.items()}
+        context = event_context(
+            job, self.config, self.integration_id, self.now, self.api.base_url
+        )
+        detections = (
+            detection
+            for feature in response.records
+            if (detection := detection_from_feature(feature, job))
+        )
         try:
-            events = [
-                prepare_event(
-                    feature,
-                    found,
-                    job,
-                    self.config,
-                    sites,
-                    integration_id=self.integration_id,
-                    now=self.now,
-                    viewer_base_url=self.api.base_url,
-                )
-                for feature in response.records
-                if (found := classify(feature, job, self.config))
-            ]
-        except InvalidFeatureError as exc:
+            events, updates = plan_events(detections, context, alerts)
+        except InvalidDetectionError as exc:
             # Never skip a detection silently: stop the job at this page.
             await self._stop_job(job, JobStatus.FAILED, f"At offset {job.offset}: {exc}")
             raise
-        # The site records are saved with the outbox, which is resent until delivered,
-        # so they cannot run ahead of what is sent. An event set aside because Gundi
-        # rejected it is taken back out of them, from the records kept here.
-        touched = {event["event_details"]["site_id"] for event in events}
-        sites_before = {
-            site: self.state.sites[site].copy(deep=True) if site in self.state.sites else None
-            for site in touched
-        }
-        self.state.sites = sites
+        # The alerts are saved with the outbox, which is resent until delivered, so
+        # they cannot run ahead of what is sent. An event set aside because Gundi
+        # rejected it is taken back out of them (_take_out_of_alerts).
+        self.state.alerts = alerts
         self.state.outbox = Outbox(
             job_name=job.name,
             events=events,
-            sites_before=sites_before,
+            updates=updates,
             next_offset=job.offset + len(response.records),
             # A short page proves exhaustion. ES totals can be lower bounds at 10,000.
             complete=len(response.records) < query.limit,
         )
-        if events:
+        if events or updates:
             # Persist the payload before sending; a page with nothing to send is
             # committed directly by flush_outbox.
             await self.save()
@@ -925,9 +1044,11 @@ class Monitor:
         data = await self.api.render_thumbnail(item.selection["query"])
         await self.sender.attach(item.event_id, item.selection["filename"], data)
 
-    async def deliver_thumbnails(self):
+    async def deliver_thumbnails(self) -> int:
+        """Try up to four queued thumbnails; return how many were tried."""
         # Bound work per poll. Persist each completed side independently of events.
-        for item in self.state.thumbnails[:4]:
+        batch = self.state.thumbnails[:4]
+        for item in batch:
             retry = False
             try:
                 await asyncio.wait_for(self._deliver_thumbnail(item), timeout=90)
@@ -946,9 +1067,10 @@ class Monitor:
             if retry:
                 self.state.thumbnails.append(item)
             await self.save()
+        return len(batch)
 
     async def collect(self) -> dict:
-        self.rejected = 0
+        self.rejected = self.updated = 0
         self.olmoearth_status = None
         await self.load()
         pending = self.state.outbox and self.state.outbox.job_name
@@ -961,18 +1083,18 @@ class Monitor:
             while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
                 sent += await self._collect_page(job)
                 pages += 1
-        await self.deliver_thumbnails()
-        kinds = Counter(event["event_details"]["detection_kind"] for event in sent)
+        thumbnails_tried = await self.deliver_thumbnails()
         # A job the opening flush finished is no longer active, but this run worked on it.
         worked_on = job or next((j for j in self.state.jobs if j.name == pending), None)
         return {
             "events_sent": len(sent),
+            "events_updated": self.updated,
             # This run only, like events_sent; the job keeps its own total.
             "events_rejected": self.rejected,
+            "thumbnails_attempted": thumbnails_tried,
             "thumbnails_pending": len(self.state.thumbnails),
-            "detections_by_kind": dict(kinds),
             "pages_read": pages,
-            "known_sites": len(self.state.sites),
+            "known_changes": len(self.state.alerts),
             # Only the job this run worked on, so log entries stay short as history grows.
             "job": worked_on and {
                 "prediction_id": worked_on.prediction_id,

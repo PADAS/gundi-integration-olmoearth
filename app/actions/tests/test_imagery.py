@@ -7,11 +7,12 @@ import httpx
 import pytest
 from shapely.geometry import box, mapping
 
-from app.actions.client import OlmoEarthClient
-from app.actions.delivery import GundiEventSender
-from app.actions.imagery import select_thumbnail
-from app.actions.monitor import Monitor
-from app.actions.monitor_state import MonitorState, ThumbnailDelivery
+from app.olmoearth.client import OlmoEarthClient
+from app.olmoearth.delivery import GundiEventSender
+from app.olmoearth.imagery import select_thumbnail
+from app.actions.tasked_monitor import Monitor
+from app.actions.tasked_state import MonitorState
+from app.olmoearth.ledger import ThumbnailDelivery
 from app.services.errors import IntegrationBadResponseError
 
 NOW = datetime(2026, 11, 19, tzinfo=timezone.utc)
@@ -71,7 +72,7 @@ async def test_attachment_upload_uses_returned_event_id():
 
 @pytest.mark.asyncio
 async def test_attachment_retry_does_not_resend_events(mocker):
-    mocker.patch("app.actions.monitor.log_action_activity", new_callable=AsyncMock)
+    mocker.patch("app.actions.tasked_monitor.log_action_activity", new_callable=AsyncMock)
     monitor = Monitor("integration", None, SimpleNamespace(render_thumbnail=AsyncMock(return_value=b"png")),
                       SimpleNamespace(set_state=AsyncMock()),
                       SimpleNamespace(send=AsyncMock(), attach=AsyncMock(side_effect=RuntimeError("offline"))), NOW)
@@ -88,7 +89,7 @@ async def test_attachment_retry_does_not_resend_events(mocker):
 
 @pytest.mark.asyncio
 async def test_attachment_failure_stops_after_three_attempts(mocker):
-    mocker.patch("app.actions.monitor.log_action_activity", new_callable=AsyncMock)
+    mocker.patch("app.actions.tasked_monitor.log_action_activity", new_callable=AsyncMock)
     monitor = Monitor("integration", None, SimpleNamespace(render_thumbnail=AsyncMock(side_effect=RuntimeError())),
                       SimpleNamespace(set_state=AsyncMock()), SimpleNamespace(attach=AsyncMock()), NOW)
     monitor.state = MonitorState(identity={}, thumbnails=[ThumbnailDelivery(

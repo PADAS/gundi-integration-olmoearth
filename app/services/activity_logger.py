@@ -250,7 +250,13 @@ def _redacted_config_dict(config) -> dict:
     return redact_secrets(config)
 
 
-def activity_logger(on_start=True, on_completion=True, on_error=True):
+def activity_logger(on_start=True, on_completion=True, on_error=True, quiet_when=None):
+    """Publish an action's start, completion and failure to the activity feed.
+
+    ``quiet_when``, given a handler's result, says the run did nothing worth a
+    completion entry. Pair it with ``on_start=False``, or such a run leaves a start
+    entry with no end. Failures are always published.
+    """
     def decorator(func):
         @wraps(func)
         async def wrapper(*args, **kwargs):
@@ -290,7 +296,7 @@ def activity_logger(on_start=True, on_completion=True, on_error=True):
                     )
                 raise
             else:
-                if on_completion:
+                if on_completion and not (quiet_when and quiet_when(result)):
                     await publish_event(
                         event=IntegrationActionComplete(
                             payload=ActionExecutionComplete(
