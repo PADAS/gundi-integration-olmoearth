@@ -217,6 +217,21 @@ class CheckPredictionStatusConfig(GenericActionConfiguration, ExecutableActionMi
     """Asks OlmoEarth how the latest prediction is doing. Changes nothing."""
 
 
+class ResetMonitorConfig(GenericActionConfiguration, ExecutableActionMixin):
+    """Forgets everything the monitor has saved, so it starts again from its settings."""
+
+    confirm_on: Optional[date] = FieldWithUIOptions(
+        None,
+        title="Confirm with today's date (UTC)",
+        description="Reset Monitor forgets this monitor's predictions, its schedule position, the changes it has already alerted on and anything waiting to be sent. It runs only when this is today's date, so a saved confirmation stops working the next day. Changes already sent to EarthRanger are sent again as new events when a prediction after the reset finds them.",
+    )
+
+    @pydantic.validator("confirm_on", pre=True)
+    def empty_is_unconfirmed(cls, value):
+        # A cleared date field may arrive as an empty string.
+        return None if value == "" else value
+
+
 class CreateEventTypeConfig(GenericActionConfiguration, ExecutableActionMixin):
     """Adds the default event type to the connected EarthRanger site."""
 

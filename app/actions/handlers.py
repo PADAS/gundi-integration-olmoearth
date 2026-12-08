@@ -24,10 +24,11 @@ from .configurations import (
     ListModelsConfig,
     ListProjectsConfig,
     PullEventsConfig,
+    ResetMonitorConfig,
     SubmitPredictionsConfig,
 )
 from .event_type import create_default_event_type
-from .tasked_monitor import Monitor
+from .tasked_monitor import Monitor, reset_monitor
 from .tasked_state import STATE_ACTION, JobStatus
 
 state_manager = IntegrationStateManager()
@@ -197,3 +198,47 @@ async def action_create_event_type(
 ) -> dict:
     """Add the default event type to each connected EarthRanger site that lacks it."""
     return await create_default_event_type(str(integration.id), action_config.category)
+
+
+@action_title("Reset Monitor")
+@activity_logger()
+async def action_reset_monitor(integration, action_config: ResetMonitorConfig) -> dict:
+    """Forget the monitor's saved state, so it starts again from its settings.
+
+    For a monitor whose project was changed, or a test monitor to start over. It
+    needs no monitor settings and no OlmoEarth token: it only removes what is saved.
+    """
+    now = datetime.now(timezone.utc)
+    if action_config.confirm_on != now.date():
+        raise IntegrationConfigurationError(
+            "Reset Monitor was not confirmed. Set \"Confirm with today's date (UTC)\" "
+            f"to today's date, which is {now.date().isoformat()} in UTC, and run it "
+            "again. Nothing was changed."
+        )
+    integration_id = str(integration.id)
+    # The same lock as the other actions: a run in progress would write the state
+    # back after it was removed.
+    if not await state_manager.set_if_absent(
+        integration_id, STATE_ACTION, source_id="lock", ttl_seconds=RUN_LOCK_TTL_SECONDS
+    ):
+        return {"status": "already_running"}
+    try:
+        result = await reset_monitor(state_manager, integration_id, now)
+    finally:
+        await state_manager.delete_state(integration_id, STATE_ACTION, source_id="lock")
+    extra = _saved_extra_date(integration)
+    if result["status"] == "reset" and extra and extra <= now.date().isoformat():
+        result["warning"] = (
+            f"\"Extra prediction on\" is still set to {extra}. The monitor no longer "
+            "knows that date has run, so the next Submit LCC Predictions run sends a "
+            "new prediction for it. Clear the field first if that is not wanted."
+        )
+    return result
+
+
+def _saved_extra_date(integration) -> str:
+    """The monitor's Extra prediction on date as saved, or "". Read without
+    validating the settings: a reset has to work when they are incomplete."""
+    saved = find_config_for_action(getattr(integration, "configurations", None) or [], "pull_events")
+    value = (getattr(saved, "data", None) or {}).get("extra_prediction_on")
+    return value if isinstance(value, str) else ""

@@ -44,6 +44,7 @@ from app.services.state import IntegrationStateManager
 from .configurations import MAX_IMAGERY_LAG_DAYS, Cadence, PullEventsConfig
 from .tasked_state import (
     ACTIVE_JOB_STATUSES,
+    RESET_SOURCE,
     STATE_ACTION,
     Job,
     JobStatus,
@@ -113,6 +114,69 @@ def build_feature_query(
             )
         ],
     )
+
+
+async def _generation(store: IntegrationStateManager, integration_id: str) -> int:
+    """How many times the monitor has been reset, as Reset Monitor recorded it."""
+    try:
+        marker = await store.get_state(integration_id, STATE_ACTION, source_id=RESET_SOURCE)
+    except ValueError:
+        return 0
+    value = marker.get("generation") if isinstance(marker, dict) else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+async def reset_monitor(
+    store: IntegrationStateManager, integration_id: str, now: datetime
+) -> dict:
+    """Forget everything saved for the monitor and say what that was.
+
+    The ledger is not loaded through a Monitor: a reset has to work on state the
+    settings no longer match, and on state that can no longer be read."""
+    generation = await _generation(store, integration_id)
+    try:
+        raw = await store.get_state(integration_id, STATE_ACTION)
+    except ValueError:
+        # Saved, but not as JSON: there is something to remove.
+        raw = None
+    else:
+        if not raw:
+            return {"status": "nothing_to_reset"}
+    try:
+        if raw is None:
+            raise ValueError("unreadable")
+        state = MonitorState.parse_obj(raw)
+        generation = max(generation, state.generation)
+        forgotten = {
+            "project_id": state.identity.get("project_id"),
+            "predictions": len(state.jobs),
+            # Still running in OlmoEarth; nothing collects their results any more.
+            "predictions_in_flight": [
+                job.prediction_id for job in state.jobs if job.status in ACTIVE_JOB_STATUSES
+            ],
+            "changes_alerted": len(state.alerts),
+            "events_waiting": len(state.outbox.events) if state.outbox else 0,
+            "updates_waiting": len(state.outbox.updates) if state.outbox else 0,
+            "thumbnails_waiting": len(state.thumbnails),
+        }
+    except ValueError:
+        forgotten = {"unreadable": True}
+    # Counted before the ledger goes, so a run that stops in between never leaves
+    # a fresh ledger that would pick up the predictions of before by their names.
+    await store.set_state(
+        integration_id,
+        STATE_ACTION,
+        {"generation": generation + 1, "reset_at": now.isoformat()},
+        source_id=RESET_SOURCE,
+    )
+    await store.delete_state(integration_id, STATE_ACTION)
+    return {
+        "status": "reset",
+        "forgotten": forgotten,
+        "next_step": "The monitor starts again from its settings on the next Submit LCC "
+        "Predictions run. The schedule counts from the first prediction date on or "
+        "after today, and every prediction is a new one.",
+    }
 
 
 def detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
@@ -196,9 +260,13 @@ class Monitor:
     async def load(self):
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
         identity = monitor_identity(self.config, self.api.base_url)
-        self.state = (
-            MonitorState.parse_obj(raw) if raw else MonitorState(identity=identity)
-        )
+        if raw:
+            self.state = MonitorState.parse_obj(raw)
+        else:
+            self.state = MonitorState(
+                identity=identity,
+                generation=await _generation(self.store, self.integration_id),
+            )
         # Only the identity keys still pinned are compared; older state also pinned
         # the area and schedule, which can now change.
         changed = sorted(
@@ -358,7 +426,10 @@ class Monitor:
     def _prediction_name(self, label: str) -> str:
         # Unique per monitor and slot, so a POST whose outcome was lost is found by
         # name on the next run instead of being sent twice.
-        return f"gundi:{self.integration_id}:{label}"
+        # After a reset the name also carries how often the monitor was reset, so
+        # the predictions of before are not found, and collected a second time.
+        reset = f"r{self.state.generation}:" if self.state.generation else ""
+        return f"gundi:{self.integration_id}:{reset}{label}"
 
     async def save(self):
         # One value holds the whole ledger, so every save is atomic.

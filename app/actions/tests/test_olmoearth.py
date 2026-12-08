@@ -18,6 +18,7 @@ from shapely.geometry import shape
 from app.actions import handlers
 from app.actions.handlers import collect_was_idle
 from app.actions.configurations import (
+    ResetMonitorConfig,
     Cadence,
     PullEventsConfig,
     SubmitPredictionsConfig,
@@ -92,12 +93,25 @@ class MemoryState:
 
     def __init__(self):
         self.value = {}
+        # What is saved apart from the ledger, by source_id.
+        self.other = {}
 
-    async def get_state(self, *args):
+    async def get_state(self, *args, source_id="no-source"):
+        if source_id != "no-source":
+            return copy.deepcopy(self.other.get(source_id, {}))
         return copy.deepcopy(self.value)
 
-    async def set_state(self, *args):
-        self.value = copy.deepcopy(args[-1])
+    async def set_state(self, integration_id, action_id, state, source_id="no-source"):
+        if source_id != "no-source":
+            self.other[source_id] = copy.deepcopy(state)
+        else:
+            self.value = copy.deepcopy(state)
+
+    async def delete_state(self, *args, source_id="no-source"):
+        if source_id != "no-source":
+            self.other.pop(source_id, None)
+        else:
+            self.value = {}
 
 
 @pytest.fixture
@@ -2596,3 +2610,225 @@ async def test_run_cut_off_during_updates_resumes_with_the_rest(config, api, sto
     assert call.args[0] != first and call.args[0] in {"g-a", "g-b"}
     assert result["events_updated"] == 1
     assert store.value["outbox"] is None
+
+
+# -- Reset Monitor ---------------------------------------------------------
+@pytest.mark.asyncio
+async def test_reset_forgets_the_saved_state_and_says_what_it_was(config, api, store):
+    await make_monitor(config, api, store).submit()
+    result = await monitor_module.reset_monitor(store, "integration-1", NOW)
+    assert result["status"] == "reset"
+    assert result["forgotten"] == {
+        "project_id": PROJECT,
+        "predictions": 1,
+        "predictions_in_flight": ["p1"],
+        "changes_alerted": 0,
+        "events_waiting": 0,
+        "updates_waiting": 0,
+        "thumbnails_waiting": 0,
+    }
+    assert store.value == {}
+    assert store.other["reset"] == {"generation": 1, "reset_at": NOW.isoformat()}
+
+
+@pytest.mark.asyncio
+async def test_reset_with_nothing_saved_changes_nothing(store):
+    assert await monitor_module.reset_monitor(store, "integration-1", NOW) == {
+        "status": "nothing_to_reset"
+    }
+    assert store.other == {}
+
+
+@pytest.mark.asyncio
+async def test_reset_clears_state_it_cannot_read(store):
+    store.value = {"jobs": "not a list"}
+    result = await monitor_module.reset_monitor(store, "integration-1", NOW)
+    assert result["forgotten"] == {"unreadable": True}
+    assert store.value == {}
+
+
+@pytest.mark.asyncio
+async def test_reset_clears_state_that_is_not_json(store, mocker):
+    store.value = {"anything": 1}
+    real = store.get_state
+
+    async def broken(*args, source_id="no-source"):
+        if source_id == "no-source":
+            raise json.JSONDecodeError("bad", "{", 0)
+        return await real(*args, source_id=source_id)
+
+    mocker.patch.object(store, "get_state", broken)
+    result = await monitor_module.reset_monitor(store, "integration-1", NOW)
+    assert result["status"] == "reset" and result["forgotten"] == {"unreadable": True}
+    assert store.value == {}
+    assert store.other["reset"]["generation"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_monitor_moved_to_another_project_runs_again_after_a_reset(config, api, store):
+    await make_monitor(config, api, store).submit()
+    config.project_id = ORG
+    with pytest.raises(IntegrationConfigurationError, match="project_id"):
+        await make_monitor(config, api, store).submit()
+    await monitor_module.reset_monitor(store, "integration-1", NOW)
+    api.create_prediction.return_value = prediction("p2", status="pending")
+    result = await make_monitor(config, api, store).submit()
+    assert result["submitted_prediction_id"] == "p2"
+    assert api.create_prediction.call_args.args[0]["project_id"] == ORG
+    assert store.value["identity"]["project_id"] == ORG
+    assert [job["prediction_id"] for job in store.value["jobs"]] == ["p2"]
+
+
+@pytest.mark.asyncio
+async def test_a_reset_monitor_does_not_pick_up_the_predictions_of_before(config, api, store):
+    """The same date in the same project: found by its old name, the completed
+    prediction would be collected again and every event sent a second time."""
+    first = await make_monitor(config, api, store).submit()
+    assert first["prediction_name"] == "gundi:integration-1:2026-10-23"
+
+    def search(request):
+        found = request.name.eq == first["prediction_name"]
+        return client.PredictionSearchResponse(records=[prediction("p1")] if found else [])
+
+    api.search_predictions.side_effect = search
+    await monitor_module.reset_monitor(store, "integration-1", NOW)
+    api.create_prediction.return_value = prediction("p2", status="pending")
+    again = await make_monitor(config, api, store).submit()
+    assert again["prediction_name"] == "gundi:integration-1:r1:2026-10-23"
+    assert again["submitted_prediction_id"] == "p2"
+    assert store.value["generation"] == 1
+    # The name stays the same for the rest of this ledger's life.
+    await make_monitor(config, api, store).submit()
+    assert [job["name"] for job in store.value["jobs"]] == [again["prediction_name"]]
+
+    await monitor_module.reset_monitor(store, "integration-1", NOW)
+    assert store.other["reset"]["generation"] == 2
+    api.create_prediction.return_value = prediction("p3", status="pending")
+    third = await make_monitor(config, api, store).submit()
+    assert third["prediction_name"] == "gundi:integration-1:r2:2026-10-23"
+
+
+@pytest.mark.asyncio
+async def test_reset_and_lock_use_the_real_state_keys():
+    manager = IntegrationStateManager()
+    saved = {
+        "integration_state.i1.lcc_monitor_v1.no-source": json.dumps({"identity": {"project_id": PROJECT}}),
+    }
+    db = AsyncMock()
+    db.get.side_effect = lambda key: saved.get(key)
+    db.set.side_effect = lambda key, value, **kw: saved.__setitem__(key, value)
+    db.delete.side_effect = lambda key: saved.pop(key, None)
+    manager.db_client = db
+    result = await monitor_module.reset_monitor(manager, "i1", NOW)
+    assert result["status"] == "reset"
+    db.delete.assert_awaited_once_with("integration_state.i1.lcc_monitor_v1.no-source")
+    assert list(saved) == ["integration_state.i1.lcc_monitor_v1.reset"]
+    assert json.loads(saved["integration_state.i1.lcc_monitor_v1.reset"])["generation"] == 1
+
+
+class LockingState(MemoryState):
+    """MemoryState with the run lock the handlers take."""
+
+    def __init__(self, locked=False):
+        super().__init__()
+        self.locked = locked
+        self.taken = 0
+        self.released = 0
+
+    async def set_if_absent(self, *args, **kwargs):
+        if self.locked:
+            return False
+        self.locked = True
+        self.taken += 1
+        return True
+
+    async def delete_state(self, *args, source_id="no-source"):
+        if source_id == "lock":
+            self.locked = False
+            self.released += 1
+        else:
+            await super().delete_state(*args, source_id=source_id)
+
+
+TODAY = dt.date(2026, 12, 4)
+
+
+@pytest.fixture
+def reset_store(mocker):
+    mocker.patch("app.services.activity_logger.publish_event", AsyncMock())
+    # The handler's clock, so the tests do not depend on the day they run.
+    clock = mocker.patch.object(handlers, "datetime")
+    clock.now.return_value = dt.datetime(2026, 12, 4, 23, 59, tzinfo=UTC)
+    saved = LockingState()
+    saved.value = {"identity": {"project_id": PROJECT}}
+    mocker.patch.object(handlers, "state_manager", saved)
+    return saved
+
+
+def integration_with(extra=None):
+    data = {"extra_prediction_on": extra} if extra else {}
+    saved = SimpleNamespace(action=SimpleNamespace(value="pull_events"), data=data)
+    return SimpleNamespace(id="integration-1", configurations=[saved])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm_on", [None, "", "2026-12-03", "2026-12-05"])
+async def test_reset_needs_todays_date_and_changes_nothing_without_it(reset_store, confirm_on):
+    with pytest.raises(IntegrationConfigurationError, match="2026-12-04 in UTC"):
+        await handlers.action_reset_monitor(
+            integration_with(), ResetMonitorConfig(confirm_on=confirm_on)
+        )
+    assert reset_store.value == {"identity": {"project_id": PROJECT}}
+    assert reset_store.taken == 0 and reset_store.released == 0
+
+
+@pytest.mark.asyncio
+async def test_confirmed_reset_clears_the_state_and_releases_the_lock(reset_store):
+    result = await handlers.action_reset_monitor(
+        integration_with(), ResetMonitorConfig(confirm_on=TODAY)
+    )
+    assert result["status"] == "reset"
+    assert result["forgotten"]["project_id"] == PROJECT
+    assert "warning" not in result
+    assert reset_store.value == {}
+    assert not reset_store.locked and reset_store.taken == 1 and reset_store.released == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra, warned", [("2026-12-04", True), ("2026-11-01", True), ("2026-12-05", False)])
+async def test_reset_warns_about_an_extra_date_that_will_run_again(reset_store, extra, warned):
+    result = await handlers.action_reset_monitor(
+        integration_with(extra), ResetMonitorConfig(confirm_on=TODAY)
+    )
+    assert ("warning" in result) is warned
+    if warned:
+        assert extra in result["warning"]
+
+
+@pytest.mark.asyncio
+async def test_reset_releases_the_lock_when_it_fails(reset_store, mocker):
+    mocker.patch.object(handlers, "reset_monitor", AsyncMock(side_effect=RuntimeError("redis")))
+    with pytest.raises(RuntimeError):
+        await handlers.action_reset_monitor(
+            integration_with(), ResetMonitorConfig(confirm_on=TODAY)
+        )
+    assert not reset_store.locked and reset_store.released == 1
+
+
+@pytest.mark.asyncio
+async def test_reset_waits_for_a_running_action(reset_store):
+    reset_store.locked = True
+    result = await handlers.action_reset_monitor(
+        integration_with(), ResetMonitorConfig(confirm_on=TODAY)
+    )
+    assert result == {"status": "already_running"}
+    assert reset_store.value == {"identity": {"project_id": PROJECT}}
+    # The lock belongs to the running action; it is not released here.
+    assert reset_store.locked and reset_store.released == 0
+
+
+def test_reset_is_a_button_with_one_optional_confirmation():
+    schema = ResetMonitorConfig.schema()
+    assert schema.get("required", []) == []
+    assert list(schema["properties"]) == ["confirm_on"]
+    assert handlers.action_reset_monitor.action_title == "Reset Monitor"

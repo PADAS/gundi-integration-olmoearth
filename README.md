@@ -53,6 +53,7 @@ Neither IDs nor the OlmoEarth environment are hardcoded in the connector.
 | `submit_predictions` | every four hours, opt-in | Submit one due schedule slot if no job is in flight. |
 | `pull_events` | every four hours, at :15 | Poll the active job, filter features, and deliver events. |
 | `check_prediction_status` | on demand | Ask OlmoEarth how the latest prediction is doing. Changes nothing. |
+| `reset_monitor` | on demand | Forget everything the monitor has saved, so it starts again from its settings. |
 | `list_projects` | reference lookup | Project dropdown: projects the API token can access. |
 | `list_models` | reference lookup | Model dropdown: finished fine-tuned models in a project. |
 
@@ -98,6 +99,33 @@ lookbehind or imply event-date precision. Missed slots catch up oldest first, wi
 **Extra prediction on** sends one prediction on that date (or as soon as it is due),
 on top of the schedule and without moving it. Set it to today to send one now; each date
 runs once, so saving the form again does not resend it.
+
+## Resetting a monitor
+
+**Reset Monitor** removes everything the monitor has saved: its predictions, its schedule
+position, the changes it has already alerted on, and events and thumbnails waiting to be
+sent. Use it for a monitor whose project was changed (the other actions refuse to run
+until then) or for a test monitor to start over. A new integration does the same without
+losing the old one's history.
+
+- It runs only when **Confirm with today's date (UTC)** is today's date. A confirmation
+  saved earlier stops working the next day.
+- It does not run while another action of the monitor is running; the result is then
+  `already_running`.
+- The result says what was forgotten. A prediction still in flight keeps running in
+  OlmoEarth, but nothing collects its result.
+- Events already in EarthRanger stay there. The monitor no longer knows about them, so a
+  change it alerted on before is sent again as a new event when a prediction submitted
+  after the reset finds it, and the earlier event is no longer updated.
+- Every prediction after a reset is a new one. Its name carries how often the monitor was
+  reset (`gundi:<integration id>:r1:<date>`), so the monitor never picks up, by name, a
+  prediction from before the reset and sends its events a second time.
+- The schedule counts from the first prediction date on or after today. A date that
+  already ran before the reset, today's or the **Extra prediction on** date, runs again.
+  The result carries a warning when **Extra prediction on** is still set to today or an
+  earlier date; clear the field first if a prediction for that date is not wanted.
+- The confirmation holds for the rest of the day in UTC, so the action can be run again
+  that day and resets again.
 
 ## Watching a prediction
 
