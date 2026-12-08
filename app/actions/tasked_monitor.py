@@ -977,6 +977,9 @@ class Monitor:
             await self.save()
         return True
 
+    def _event_context(self, job: Job) -> EventContext:
+        return event_context(job, self.config, self.integration_id, self.now, self.api.base_url)
+
     def _detection(self, feature: Feature, job: Job) -> Optional[Detection]:
         return detection_from_feature(feature, job)
 
@@ -1004,9 +1007,7 @@ class Monitor:
             return []
         # A working copy: an invalid page leaves the committed alerts untouched.
         alerts = {key: record.copy(deep=True) for key, record in self.state.alerts.items()}
-        context = event_context(
-            job, self.config, self.integration_id, self.now, self.api.base_url
-        )
+        context = self._event_context(job)
         detections = (
             detection
             for feature in response.records

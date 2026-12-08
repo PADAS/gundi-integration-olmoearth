@@ -33,6 +33,14 @@ a later result that finds the same change updates its first event. Submit LCC Pr
 does nothing for a monthly monitor and logs nothing. Check Prediction Status names the
 current result and how far the monitor has read it.
 
+Each event's OlmoEarth Link (`olmoearth_link`) opens the change on Studio's Land Change
+page, in the result it was found in: `land-change?prediction_result=<result>&when=<first
+month>..<last month>&at=<lon>,<lat>#15/<lat>/<lon>`. `at` opens the change's details, where
+Studio also asks for feedback, but only for a change the page's filters show, so the link
+always sets `when` and lowers `confidence` for a change scored below the page's default of
+50%. The page needs an OlmoEarth login while the global result is private. An update points
+the link at the newer result.
+
 A monthly monitor takes the change's dates from the polygon's `change_onset_time` (or
 `oe_start_time`) and `oe_end_time`, as Studio's Land Change page does, and sends them as
 `ts_start`/`ts_end`, so its events look the same as a weekly monitor's.

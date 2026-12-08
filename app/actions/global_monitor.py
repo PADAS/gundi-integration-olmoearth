@@ -8,9 +8,11 @@ from there (alerted changes, the outbox, updates, thumbnails) is the tasked
 monitor's own code.
 """
 
+from dataclasses import replace
 from typing import Optional
 
 from app import settings
+from app.olmoearth.change_events import EventContext
 from app.olmoearth.client import Feature
 from app.olmoearth.detection import Detection, InvalidDetectionError, parse_change_date
 from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
@@ -95,9 +97,20 @@ class GlobalMonitor(Monitor):
 
     def _project_url(self, project_id=None) -> str:
         """The global map on Studio's Land Change page."""
-        result_id = settings.OLMOEARTH_GLOBAL_RESULT_ID
+        return self._land_change_url(settings.OLMOEARTH_GLOBAL_RESULT_ID)
+
+    def _land_change_url(self, result_id: Optional[str]) -> str:
+        # Studio serves its pages from the API's own origin. The page needs a login
+        # while the global result is private.
         query = f"?prediction_result={result_id}" if result_id else ""
         return f"{self.api.base_url}/land-change{query}"
+
+    def _event_context(self, job: Job) -> EventContext:
+        # Each event links to its change on the Land Change page, in the result it
+        # was found in.
+        return replace(
+            super()._event_context(job), land_change_url=self._land_change_url(job.result_id)
+        )
 
     def _detection(self, feature: Feature, job: Job) -> Optional[Detection]:
         return global_detection_from_feature(feature, job)

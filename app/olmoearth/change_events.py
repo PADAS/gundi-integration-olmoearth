@@ -67,6 +67,10 @@ class EventContext:
     # A viewer link without the map position, which each event appends; None when
     # the run has no viewer.
     viewer_url: Optional[str] = None
+    # Studio's Land Change page showing the run's result, without the change's dates
+    # and position, which each event adds (land_change_link). Used in place of
+    # viewer_url when set.
+    land_change_url: Optional[str] = None
 
 
 def _utc_midnight(day: date) -> str:
@@ -102,6 +106,40 @@ def geohash(lat: float, lon: float, precision: int) -> str:
             out.append(_GEOHASH_ALPHABET[cell])
             bits, cell = 0, 0
     return "".join(out)
+
+
+# The Land Change page's default minimum confidence, in percent. A change below it is
+# hidden there, and the page's ``at`` selects only a change it shows.
+LAND_CHANGE_DEFAULT_CONFIDENCE = 50
+# How the global map scores a change: change_score_max_num runs from 0 to 255.
+CHANGE_SCORE_PROPERTY = "change_score_max_num"
+CHANGE_SCORE_MAX = 255
+
+
+def _month(day: date) -> str:
+    return day.isoformat()[:7]
+
+
+def land_change_link(page_url: str, detection: Detection, lon: float, lat: float) -> str:
+    """The Land Change page, opened on this change.
+
+    ``at`` opens the change's details, which is also where its feedback is given, but
+    only for a change the page's filters show: ``when`` covers the change's months
+    (the page shows only the latest month otherwise), and ``confidence`` is lowered
+    for a change scored below the page's default.
+    """
+    first = detection.changed_on
+    raw = detection.properties
+    last = parse_change_date(raw[CHANGE_END_PROPERTY]) if CHANGE_END_PROPERTY in raw else first
+    query = f"&when={_month(first)}..{_month(max(first, last))}"
+    score = raw.get(CHANGE_SCORE_PROPERTY)
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        percent = int(100 * score / CHANGE_SCORE_MAX)
+        if percent < LAND_CHANGE_DEFAULT_CONFIDENCE:
+            query += f"&confidence={max(percent, 0)}"
+    separator = "&" if "?" in page_url else "?"
+    query = separator + query[1:]
+    return f"{page_url}{query}&at={lon:.6f},{lat:.6f}#15/{lat:.6f}/{lon:.6f}"
 
 
 def event_id(integration_id: str, result_id: str, detection_id: str) -> str:
@@ -143,8 +181,12 @@ def build_event(detection: Detection, context: EventContext) -> dict:
             "change_outcome": detection.change_type,
         }
     )
-    if context.viewer_url:
+    link = None
+    if context.land_change_url:
+        link = land_change_link(context.land_change_url, detection, point.x, point.y)
+    elif context.viewer_url:
         link = f"{context.viewer_url}#13.95/{point.y:.6f}/{point.x:.6f}"
+    if link:
         # The default event type's form shows olmoearth_link; forms set up before it
         # map prediction_viewer_url.
         props[VIEWER_LINK_FIELD] = props["prediction_viewer_url"] = link

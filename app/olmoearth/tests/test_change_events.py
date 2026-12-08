@@ -1,6 +1,7 @@
 """The shared event builder and alert routing work from a Detection alone."""
 
 import ast
+from dataclasses import replace
 import datetime as dt
 from pathlib import Path
 
@@ -140,3 +141,33 @@ def test_shared_code_does_not_import_monitor_code():
             assert not (
                 module == "app.actions" or module.startswith("app.actions.")
             ), path.name
+
+
+def land_change_context(run_id="run-1"):
+    return replace(
+        context(run_id, viewer_url="https://v.test/viewer/1"),
+        land_change_url="https://oe.test/land-change?prediction_result=r1",
+    )
+
+
+def test_land_change_link_opens_the_change_in_its_months():
+    details = build_event(detection(), land_change_context())["event_details"]
+    link = details["olmoearth_link"]
+    assert link.startswith(
+        "https://oe.test/land-change?prediction_result=r1&when=2026-09..2026-09&at=10.000"
+    )
+    # The page frames the change; the Land Change link wins over a viewer link.
+    assert "#15/10.000" in link and "viewer" not in link
+    assert "confidence" not in link
+    assert details["prediction_viewer_url"] == link
+
+
+@pytest.mark.parametrize("score, confidence", [(100, "&confidence=39"), (128, None), (0, "&confidence=0")])
+def test_land_change_link_shows_a_change_scored_below_the_default(score, confidence):
+    found = detection(ts_end="2026-11-02", change_score_max_num=score)
+    link = build_event(found, land_change_context())["event_details"]["olmoearth_link"]
+    assert "&when=2026-09..2026-11" in link
+    if confidence:
+        assert confidence + "&at=" in link
+    else:
+        assert "confidence" not in link

@@ -154,6 +154,11 @@ async def test_collect_reads_the_current_result_once(config, api, store):
     assert details["oe_end_time"] == "2026-10-31T00:00:00+00:00"
     assert details["prediction_id"] == "prediction-of-1111"
     assert details["model_id"] == GLOBAL_MODEL
+    # The change on Studio's Land Change page, in the result it was found in.
+    assert details["olmoearth_link"].startswith(
+        f"https://example.test/land-change?prediction_result={RESULT}"
+        "&when=2026-08..2026-10&at=10.5"
+    )
     # A short page completes the result; the next run has nothing to do.
     assert job.status == "complete"
     api.get_prediction_result.reset_mock()
@@ -173,6 +178,7 @@ async def test_next_month_updates_the_first_event(config, api, store, monkeypatc
     event_id, changes = later.sender.update.call_args.args
     assert event_id == "gundi-0"
     assert changes["event_details"]["prediction_result_id"] == NEXT_RESULT
+    assert f"prediction_result={NEXT_RESULT}" in changes["event_details"]["olmoearth_link"]
     assert [job.result_id for job in later.state.jobs] == [RESULT, NEXT_RESULT]
 
 
