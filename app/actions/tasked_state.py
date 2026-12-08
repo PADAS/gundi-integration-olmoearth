@@ -7,7 +7,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, root_validator
 
-from app.olmoearth.ledger import AlertRecord, Outbox, ThumbnailDelivery, alert_key
+from app.olmoearth.ledger import AlertRecord, FeedbackRecord, Outbox, ThumbnailDelivery, alert_key
 
 from .configurations import PullEventsConfig
 
@@ -95,6 +95,8 @@ class MonitorState(BaseModel):
     alerts: dict[str, AlertRecord] = Field(default_factory=dict)
     outbox: Optional[Outbox] = None
     thumbnails: list[ThumbnailDelivery] = Field(default_factory=list)
+    # Feedback sent to OlmoEarth, by EarthRanger event ID.
+    feedback: dict[str, FeedbackRecord] = Field(default_factory=dict)
 
     @root_validator(pre=True)
     def _alerts_from_site_records(cls, values):

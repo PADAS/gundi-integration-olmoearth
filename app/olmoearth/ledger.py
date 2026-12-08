@@ -46,6 +46,16 @@ class Outbox(BaseModel):
     complete: bool
 
 
+class FeedbackRecord(BaseModel):
+    """Feedback on one EarthRanger event, as saved in OlmoEarth."""
+
+    feedback_id: str
+    # Feedback belongs to one prediction; an answer about a later one is new feedback.
+    prediction_id: str
+    # What was sent, so an unchanged answer is not sent again (Feedback.fingerprint).
+    fingerprint: str
+
+
 class ThumbnailDelivery(BaseModel):
     event_id: str
     event: dict

@@ -45,6 +45,32 @@ A monthly monitor takes the change's dates from the polygon's `change_onset_time
 `oe_start_time`) and `oe_end_time`, as Studio's Land Change page does, and sends them as
 `ts_start`/`ts_end`, so its events look the same as a weekly monitor's.
 
+## Feedback from EarthRanger
+
+EarthRanger users answer "Is this detection correct?" on an event, and the connector saves
+the answer to OlmoEarth through its prediction-feedback API, in the format Studio's Land
+Change page uses: a rating (Yes 1, Partly 0, No -1) and a comment whose first lines are the
+"what's wrong" options picked, followed by the user's comment (marked "From EarthRanger").
+
+The answer is read from three fields of the event's form, which have to be added to the
+event type in EarthRanger's form builder:
+
+| Field | Values |
+| --- | --- |
+| `oe_feedback_correct` | Yes, Partly or No |
+| `oe_feedback_issues` | Any of: No change occurred, Incorrect change type, Incorrect land cover, Incorrect dates |
+| `oe_feedback_comment` | Free text |
+
+Each answer is sent once, and again only when it changes: as an update of the same feedback
+while the event shows the same prediction, as new feedback once a later month updated it.
+The OlmoEarth token must not be read-only, since saving feedback is a write. Feedback is
+saved under the token's OlmoEarth user.
+
+**Not wired yet:** `Monitor.send_feedback` takes EarthRanger events, but nothing reads them
+from EarthRanger yet. Gundi sends events to EarthRanger and brings no edits back, so the
+connector needs its own way to read them (an action on the EarthRanger integration, an
+EarthRanger webhook, or an EarthRanger token of its own).
+
 ## Weekly monitors (paused)
 
 Weekly monitors submit their own ("tasked") predictions. They are hidden from the form for
@@ -379,6 +405,7 @@ own jobs, one per global result, and reads their polygons, and everything else i
 - `app/actions/tasked_state.py`: the tasked monitor's ledger (jobs, schedule) and identity.
 - `app/actions/global_monitor.py`: the monthly monitor; turns global map polygons into
   detections.
+- `app/olmoearth/feedback.py`: an EarthRanger event's answer as OlmoEarth prediction feedback.
 - `app/olmoearth/client.py`: OlmoEarth HTTP requests and API payload schemas.
 - `app/olmoearth/detection.py`: the `Detection` every source produces, and date parsing.
 - `app/olmoearth/change_events.py`: site IDs and the EarthRanger event payload.

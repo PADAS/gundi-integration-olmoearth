@@ -439,6 +439,23 @@ class OlmoEarthClient:
         path = f"/api/v1/prediction-results/{result_id}"
         return self._one(GlobalResultResponse, await self._request("GET", path), path)
 
+    FEEDBACK_PATH = "/api/v1/prediction-feedback"
+
+    async def create_feedback(self, body: dict) -> str:
+        """Save feedback on a prediction; return its ID. Never retried: a lost answer
+        would save it twice."""
+        payload = await self._request("POST", self.FEEDBACK_PATH, body, attempts=1)
+        return str(_single_record(payload, "OlmoEarth did not return the saved feedback.")["id"])
+
+    async def update_feedback(self, feedback_id: str, body: dict) -> None:
+        """Replace saved feedback. Its prediction cannot change, so it is not sent."""
+        update = {key: value for key, value in body.items() if key != "prediction_id"}
+        path = f"{self.FEEDBACK_PATH}/{feedback_id}"
+        _single_record(
+            await self._request("PUT", path, update),
+            "OlmoEarth did not return the updated feedback.",
+        )
+
     async def search_features(
         self, result_id: str, request: FeatureSearchRequest
     ) -> FeatureSearchResponse:
