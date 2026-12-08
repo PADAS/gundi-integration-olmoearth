@@ -1,14 +1,35 @@
 {
-  "project_id": "00000000-0000-0000-0000-000000000001",
-  "model_id": "00000000-0000-0000-0000-000000000002",
   "area_of_interest": {
     "type": "Polygon",
-    "coordinates": [[[10, 10], [10.01, 10], [10.01, 10.01], [10, 10.01], [10, 10]]]
+    "coordinates": [
+      [
+        [
+          10,
+          10
+        ],
+        [
+          10.01,
+          10
+        ],
+        [
+          10.01,
+          10.01
+        ],
+        [
+          10,
+          10.01
+        ],
+        [
+          10,
+          10
+        ]
+      ]
+    ]
   },
-  "cadence": "monthly",
-  "schedule_start": "2026-10-23",
   "select_all_types": false,
-  "post_change_types": ["mining"],
+  "post_change_types": [
+    "mining"
+  ],
   "event_type": "olmoearth_detection",
   "run_on_schedule": true
 }

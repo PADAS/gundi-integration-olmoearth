@@ -28,6 +28,7 @@ from .configurations import (
     SubmitPredictionsConfig,
 )
 from .event_type import create_default_event_type
+from .global_monitor import GlobalMonitor
 from .tasked_monitor import Monitor, reset_monitor
 from .tasked_state import STATE_ACTION, JobStatus
 
@@ -55,11 +56,39 @@ def get_monitor_config(integration) -> PullEventsConfig:
     return PullEventsConfig.parse_obj(saved.data)
 
 
-def client_for(integration, auth_config=None) -> client.OlmoEarthClient:
+def api_token(integration, auth_config=None) -> str:
+    """The token the deployment sets, or else the one saved in Authenticate.
+
+    A token entered in an Authenticate run being tested is used first, so that run
+    checks the token it was given."""
+    if auth_config is None and settings.OLMOEARTH_API_TOKEN:
+        return settings.OLMOEARTH_API_TOKEN
     auth_config = auth_config or get_auth_config(integration)
+    if auth_config.api_token is None:
+        if settings.OLMOEARTH_API_TOKEN:
+            return settings.OLMOEARTH_API_TOKEN
+        raise IntegrationConfigurationError(
+            "No OlmoEarth API token is set for this deployment or this integration."
+        )
+    return auth_config.api_token.get_secret_value()
+
+
+def client_for(integration, auth_config=None) -> client.OlmoEarthClient:
     return client.OlmoEarthClient(
-        base_url=integration.base_url,
-        api_token=auth_config.api_token.get_secret_value(),
+        base_url=integration.base_url, api_token=api_token(integration, auth_config)
+    )
+
+
+def monitor_for(integration_id: str, config: PullEventsConfig, api) -> Monitor:
+    """A monthly monitor reads the global map; a weekly one submits predictions."""
+    kind = GlobalMonitor if config.reads_global_map else Monitor
+    return kind(
+        integration_id,
+        config,
+        api,
+        state_manager,
+        GundiEventSender(integration_id),
+        datetime.now(timezone.utc),
     )
 
 
@@ -115,15 +144,7 @@ async def run_monitor(
         return {"status": "already_running"}
     try:
         async with client_for(integration) as api:
-            monitor = Monitor(
-                integration_id,
-                config,
-                api,
-                state_manager,
-                GundiEventSender(integration_id),
-                datetime.now(timezone.utc),
-            )
-            return await work(monitor)
+            return await work(monitor_for(integration_id, config, api))
     finally:
         await state_manager.delete_state(integration_id, STATE_ACTION, source_id="lock")
 
@@ -132,7 +153,13 @@ async def run_monitor(
 # a run that found nothing to do logs nothing, so the activity log shows the runs
 # that submitted, collected or failed. Their start is not logged either, so a quiet
 # run leaves no entry without an end.
-IDLE_SUBMIT_STATUSES = {"already_running", "not_due", "waiting_for_existing_prediction"}
+IDLE_SUBMIT_STATUSES = {
+    "already_running",
+    "not_due",
+    "waiting_for_existing_prediction",
+    # A monthly monitor submits nothing; OlmoEarth publishes the global map.
+    "not_used_for_monthly",
+}
 IDLE_COLLECT_COUNTS = (
     "events_sent", "events_updated", "events_rejected", "pages_read", "thumbnails_attempted"
 )
@@ -159,14 +186,14 @@ def collect_was_idle(result: dict) -> bool:
 async def action_submit_predictions(
     integration, action_config: SubmitPredictionsConfig
 ) -> dict:
-    return await run_monitor(integration, get_monitor_config(integration), Monitor.submit)
+    return await run_monitor(integration, get_monitor_config(integration), lambda monitor: monitor.submit())
 
 
 @action_title("Collect LCC Events")
 @crontab_schedule("15 */4 * * *")
 @activity_logger(on_start=False, quiet_when=collect_was_idle)
 async def action_pull_events(integration, action_config: PullEventsConfig) -> dict:
-    return await run_monitor(integration, action_config, Monitor.collect)
+    return await run_monitor(integration, action_config, lambda monitor: monitor.collect())
 
 
 @action_title("Check Prediction Status")
@@ -180,14 +207,7 @@ async def action_check_prediction_status(
     """
     integration_id = str(integration.id)
     async with client_for(integration) as api:
-        monitor = Monitor(
-            integration_id,
-            get_monitor_config(integration),
-            api,
-            state_manager,
-            GundiEventSender(integration_id),
-            datetime.now(timezone.utc),
-        )
+        monitor = monitor_for(integration_id, get_monitor_config(integration), api)
         return await monitor.status()
 
 

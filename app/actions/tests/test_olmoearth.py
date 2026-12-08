@@ -17,6 +17,7 @@ from shapely.geometry import shape
 
 from app.actions import handlers
 from app.actions.handlers import collect_was_idle
+from app.actions import configurations as configurations_module
 from app.actions.configurations import (
     ResetMonitorConfig,
     Cadence,
@@ -80,6 +81,15 @@ def config():
 def activity_log(mocker):
     """The template's activity log publishes to PubSub; record calls instead."""
     return mocker.patch.object(monitor_module, "log_action_activity", AsyncMock())
+
+
+@pytest.fixture
+def weekly_form(monkeypatch):
+    """The form as it is with weekly monitors offered again."""
+    monkeypatch.setattr(configurations_module, "WEEKLY_MONITORS_ENABLED", True)
+    monkeypatch.setattr(PullEventsConfig, "__schema_cache__", {})
+    yield
+    PullEventsConfig.__schema_cache__.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -459,7 +469,7 @@ async def test_get_model_reads_the_wizard_answers():
     assert model.wizard_answers == {"lookahead_duration": 4}
 
 
-def test_imagery_lag_defaults_to_two_weeks_and_follows_the_extra_date(config):
+def test_imagery_lag_defaults_to_two_weeks_and_follows_the_extra_date(config, weekly_form):
     assert config.imagery_lag_days == 14
     order = PullEventsConfig.ui_schema()["ui:order"]
     assert order.index("imagery_lag_days") == order.index("extra_prediction_on") + 1
@@ -1016,15 +1026,16 @@ async def test_event_and_monitor_id_are_separate(config, api, store):
     assert event["event_details"]["external_event_id"] != event["source"]
 
 
-def test_portal_schema_and_example_keep_environment_and_ids_configurable():
+def test_portal_schema_and_example_keep_environment_and_ids_configurable(weekly_form):
     example = json.loads(
         (
-            Path(__file__).resolve().parents[3] / "examples" / "lcc-monitor.json"
+            Path(__file__).resolve().parents[3] / "examples" / "lcc-monitor-weekly.json"
         ).read_text()
     )
     parsed = PullEventsConfig.parse_obj(example)
     schema = PullEventsConfig.schema()
-    assert "project_id" in schema["required"] and "model_id" in schema["required"]
+    assert "project_id" in schema["properties"] and "model_id" in schema["properties"]
+    assert not parsed.reads_global_map
     assert schema["properties"]["post_change_types"]["type"] == "array"
     assert schema["properties"]["post_change_types"]["uniqueItems"] is True
     assert PullEventsConfig.ui_schema()["post_change_types"]["ui:widget"] == "select"
@@ -2041,7 +2052,7 @@ async def test_result_reports_only_the_current_job(config, api, store):
     assert (await make_monitor(config, api, store).collect())["job"] is None
 
 
-def test_form_dropdowns_name_registered_reference_actions():
+def test_form_dropdowns_name_registered_reference_actions(weekly_form):
     from app.actions.core import ReferenceActionConfiguration, discover_actions
 
     actions = discover_actions("app.actions.handlers", "action_")

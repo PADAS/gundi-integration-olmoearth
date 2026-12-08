@@ -13,14 +13,46 @@ The PR contains a backend connector; it does not deploy a website. Gundi's porta
 renders the registered action schemas as forms. See [local development](local/LOCAL_DEVELOPMENT.md#viewing-the-olmoearth-prototype)
 for API browsing, the services needed for the real form, and staging setup.
 
-## Configure the pilot
+## Monthly monitors (the only kind offered now)
+
+OlmoEarth runs its land change model over the whole world each month and publishes the
+result as a new Prediction Result. A monthly monitor reads that result for its area and
+sends the changes it finds; it submits no prediction, so it needs no project or model.
+
+The deployment sets two environment values (in Gundi's infra, never in this public
+repository):
+
+| Setting | What it is |
+| --- | --- |
+| `OLMOEARTH_API_TOKEN` | The OlmoEarth API key every monitor uses. A monitor falls back to the token saved in its Authenticate action only when this is unset. |
+| `OLMOEARTH_GLOBAL_RESULT_ID` | The current month's global result. Set it to the new result each month; collection moves on to it once it has finished reading the previous one. |
+
+The form asks only for the area, the change types, an optional cutoff date, thumbnails and
+the EarthRanger event type. Collect LCC Events reads the current result once, page by page;
+a later result that finds the same change updates its first event. Submit LCC Predictions
+does nothing for a monthly monitor and logs nothing. Check Prediction Status names the
+current result and how far the monitor has read it.
+
+A monthly monitor takes the change's dates from the polygon's `change_onset_time` (or
+`oe_start_time`) and `oe_end_time`, as Studio's Land Change page does, and sends them as
+`ts_start`/`ts_end`, so its events look the same as a weekly monitor's.
+
+## Weekly monitors (paused)
+
+Weekly monitors submit their own ("tasked") predictions. They are hidden from the form for
+now, not removed: `WEEKLY_MONITORS_ENABLED` in `app/actions/configurations.py` brings back
+the frequency, project, model, schedule and imagery-lag settings. A monitor saved with
+`cadence: weekly` still runs as before. The rest of this section, and most of this README,
+describes them.
+
+## Configure a weekly monitor
 
 The Gundi action schemas generate the form. Use the integration's base URL for the
 OlmoEarth environment and configure its Authenticate action with the API token.
 [Placeholder examples](examples/README.md) cover both settings and the separate
 Gundi runner credentials.
 
-1. Save **Collect LCC Events** (`pull_events`) using `examples/lcc-monitor.json` as a
+1. Save **Collect LCC Events** (`pull_events`) using `examples/lcc-monitor-weekly.json` as a
    starting point. Every ID and the small example polygon are placeholders. Replace the
    project/model, area and date-property name through the form. Project and
    model are UUIDs (as in their Studio URLs). Portals with reference-data support offer
@@ -326,9 +358,10 @@ action in the Gundi environment, or this connector says so and runs nothing.
 ## Code layout
 
 Code every kind of monitor shares lives in `app/olmoearth/` and must not import from
-`app/actions/`. Code for one kind of monitor lives in `app/actions/`. Only tasked
-(prediction-per-slot) monitors exist today; a global monitor reading OlmoEarth's monthly
-change map will sit beside them, and the two may later become separate connectors.
+`app/actions/`. Code for one kind of monitor lives in `app/actions/`. Monthly monitors read
+OlmoEarth's global change map (`global_monitor.py`); weekly ones submit predictions
+(`tasked_monitor.py`). The global monitor is a subclass of the tasked one: it starts its
+own jobs, one per global result, and reads their polygons, and everything else is shared.
 
 - `app/routers/actions.py`: shared HTTP routes for executing Gundi actions.
 - `app/actions/configurations.py`: partner form settings and validation.
@@ -336,6 +369,8 @@ change map will sit beside them, and the two may later become separate connector
 - `app/actions/tasked_monitor.py`: submission, collection, pagination and delivery recovery;
   turns features-search polygons into detections.
 - `app/actions/tasked_state.py`: the tasked monitor's ledger (jobs, schedule) and identity.
+- `app/actions/global_monitor.py`: the monthly monitor; turns global map polygons into
+  detections.
 - `app/olmoearth/client.py`: OlmoEarth HTTP requests and API payload schemas.
 - `app/olmoearth/detection.py`: the `Detection` every source produces, and date parsing.
 - `app/olmoearth/change_events.py`: site IDs and the EarthRanger event payload.

@@ -977,6 +977,13 @@ class Monitor:
             await self.save()
         return True
 
+    def _detection(self, feature: Feature, job: Job) -> Optional[Detection]:
+        return detection_from_feature(feature, job)
+
+    async def _start_next_job(self) -> None:
+        """Start a job the monitor finds for itself. A tasked monitor's jobs come
+        from submit() instead."""
+
     async def _collect_page(self, job: Job) -> list[dict]:
         """Read, stage and deliver one page; return the events sent."""
         if job.offset >= RESULT_WINDOW:
@@ -1003,7 +1010,7 @@ class Monitor:
         detections = (
             detection
             for feature in response.records
-            if (detection := detection_from_feature(feature, job))
+            if (detection := self._detection(feature, job))
         )
         try:
             events, updates = plan_events(detections, context, alerts)
@@ -1075,6 +1082,7 @@ class Monitor:
         await self.load()
         pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
+        await self._start_next_job()
         pages = 0
         # submit() never starts a prediction while another is active, so there is
         # at most one job to collect.
