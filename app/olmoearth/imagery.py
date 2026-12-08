@@ -2,10 +2,14 @@
 
 import math
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 
+from PIL import Image, ImageDraw
 from shapely.geometry import box, shape
 
 COLLECTION = "sentinel-2-l2a"
+# A bright yellow that stands out against vegetation, soil, water and cloud.
+OUTLINE_COLOR = (255, 221, 0)
 
 
 def thumbnail_area(event):
@@ -62,3 +66,33 @@ async def select_thumbnail(api, event, side, today):
                 },
             }
     return None
+
+
+def outline_change(png: bytes, bounds: list, geometry: dict) -> bytes:
+    """The thumbnail with the change's polygon drawn on it, as an outline only.
+
+    OlmoEarth renders imagery without overlays, so the outline is drawn here. The
+    image covers ``bounds`` (west, south, east, north); over a thumbnail's 1 to 2 km
+    a linear map from degrees to pixels is accurate to well under a pixel.
+    """
+    image = Image.open(BytesIO(png)).convert("RGB")
+    width, height = image.size
+    west, south, east, north = bounds
+
+    def pixel(lon: float, lat: float) -> tuple:
+        return (
+            (lon - west) / (east - west) * width,
+            (north - lat) / (north - south) * height,
+        )
+
+    area = shape(geometry)
+    polygons = getattr(area, "geoms", [area])
+    draw = ImageDraw.Draw(image)
+    line = max(2, round(width / 256))
+    for polygon in polygons:
+        for ring in (polygon.exterior, *polygon.interiors):
+            draw.line([pixel(x, y) for x, y in ring.coords], fill=OUTLINE_COLOR,
+                      width=line, joint="curve")
+    out = BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()

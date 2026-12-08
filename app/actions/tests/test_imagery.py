@@ -9,7 +9,11 @@ from shapely.geometry import box, mapping
 
 from app.olmoearth.client import OlmoEarthClient
 from app.olmoearth.delivery import GundiEventSender
-from app.olmoearth.imagery import select_thumbnail
+from io import BytesIO
+
+from PIL import Image
+
+from app.olmoearth.imagery import OUTLINE_COLOR, outline_change, select_thumbnail, thumbnail_area
 from app.actions.tasked_monitor import Monitor
 from app.actions.tasked_state import MonitorState
 from app.olmoearth.ledger import ThumbnailDelivery
@@ -99,3 +103,63 @@ async def test_attachment_failure_stops_after_three_attempts(mocker):
     await monitor.deliver_thumbnails()
     assert not monitor.state.thumbnails
     monitor.sender.attach.assert_not_awaited()
+
+
+def gray_png(width=512, height=512) -> bytes:
+    out = BytesIO()
+    Image.new("RGB", (width, height), (90, 90, 90)).save(out, format="PNG")
+    return out.getvalue()
+
+
+def test_outline_is_drawn_around_the_change_and_not_over_it():
+    bounds = [0.0, 0.0, 1.0, 1.0]
+    square = mapping(box(0.25, 0.25, 0.75, 0.75))
+    image = Image.open(BytesIO(outline_change(gray_png(), bounds, square)))
+    assert image.size == (512, 512)
+    # North is up: the square's edges run along x = 128 and 384, y = 128 and 384.
+    for edge in [(128, 256), (384, 256), (256, 128), (256, 384)]:
+        assert image.getpixel(edge) == OUTLINE_COLOR
+    # Inside and outside stay as the satellite showed them.
+    assert image.getpixel((256, 256)) == (90, 90, 90)
+    assert image.getpixel((40, 40)) == (90, 90, 90)
+
+
+def test_outline_draws_every_part_of_a_multipolygon():
+    parts = {"type": "MultiPolygon", "coordinates": [
+        mapping(box(0.1, 0.1, 0.2, 0.2))["coordinates"],
+        mapping(box(0.8, 0.8, 0.9, 0.9))["coordinates"],
+    ]}
+    image = Image.open(BytesIO(outline_change(gray_png(), [0, 0, 1, 1], parts)))
+    assert image.getpixel((round(0.1 * 512), round(0.85 * 512))) == OUTLINE_COLOR
+    assert image.getpixel((round(0.8 * 512), round(0.15 * 512))) == OUTLINE_COLOR
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_is_attached_with_the_change_outlined(mocker):
+    mocker.patch("app.actions.tasked_monitor.log_action_activity", new_callable=AsyncMock)
+    bounds = thumbnail_area(EVENT)
+    monitor = Monitor("integration", None, SimpleNamespace(render_thumbnail=AsyncMock(return_value=gray_png())),
+                      SimpleNamespace(set_state=AsyncMock()), SimpleNamespace(attach=AsyncMock()), NOW)
+    monitor.state = MonitorState(identity={}, thumbnails=[ThumbnailDelivery(
+        event_id="event", event=EVENT, side="after",
+        selection={"filename": "after.png", "query": {"bbox": bounds}},
+    )])
+    await monitor.deliver_thumbnails()
+    event_id, filename, data = monitor.sender.attach.call_args.args
+    image = Image.open(BytesIO(data))
+    assert OUTLINE_COLOR in {color for _, color in image.getcolors(512 * 512)}
+    assert not monitor.state.thumbnails
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_that_cannot_be_outlined_is_attached_as_rendered(mocker):
+    mocker.patch("app.actions.tasked_monitor.log_action_activity", new_callable=AsyncMock)
+    monitor = Monitor("integration", None, SimpleNamespace(render_thumbnail=AsyncMock(return_value=b"not a png")),
+                      SimpleNamespace(set_state=AsyncMock()), SimpleNamespace(attach=AsyncMock()), NOW)
+    monitor.state = MonitorState(identity={}, thumbnails=[ThumbnailDelivery(
+        event_id="event", event=EVENT, side="after",
+        selection={"filename": "after.png", "query": {"bbox": [0, 0, 1, 1]}},
+    )])
+    await monitor.deliver_thumbnails()
+    assert monitor.sender.attach.call_args.args[2] == b"not a png"
+    assert not monitor.state.thumbnails

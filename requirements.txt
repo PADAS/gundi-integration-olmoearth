@@ -87,6 +87,8 @@ numpy==2.2.6
     # via shapely
 packaging==26.2
     # via marshmallow
+pillow==11.3.0
+    # via -r requirements.in
 prometheus-client==0.26.0
     # via gcloud-aio-pubsub
 propcache==0.5.2

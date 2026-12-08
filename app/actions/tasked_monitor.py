@@ -28,7 +28,7 @@ from app.olmoearth.detection import (
     InvalidDetectionError,
     parse_change_date,
 )
-from app.olmoearth.imagery import select_thumbnail
+from app.olmoearth.imagery import outline_change, select_thumbnail
 from app.olmoearth.ledger import AlertRecord, EventUpdate, Outbox, ThumbnailDelivery
 from app.services.activity_logger import LogLevel, log_action_activity
 from app.services.errors import (
@@ -1050,6 +1050,13 @@ class Monitor:
             )
             return
         data = await self.api.render_thumbnail(item.selection["query"])
+        try:
+            data = outline_change(
+                data, item.selection["query"]["bbox"], item.event["geometry"]["geometry"]
+            )
+        except Exception:
+            # The image is still evidence without its outline.
+            logger.exception("Could not outline the change on thumbnail %s", item.event_id)
         await self.sender.attach(item.event_id, item.selection["filename"], data)
 
     async def deliver_thumbnails(self) -> int:
