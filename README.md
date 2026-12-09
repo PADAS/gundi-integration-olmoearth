@@ -16,36 +16,67 @@ for API browsing, the services needed for the real form, and staging setup.
 ## Monthly monitors (the only kind offered now)
 
 OlmoEarth runs its land change model over the whole world each month and publishes the
-result as a new Prediction Result. A monthly monitor reads that result for its area and
-sends the changes it finds; it submits no prediction, so it needs no project or model.
+map as a new run. A monthly monitor reads that run for its area and sends the changes it
+finds; it submits no prediction, so it needs no project or model.
 
-The deployment sets two environment values (in Gundi's infra, never in this public
+Monthly monitors read the global map from OlmoEarth's public CDN, at
+`https://data-cdn.olmoearth.allenai.org/land-change/`. OlmoEarth publishes one folder per
+monthly run, named by its date (`20261201/`). Each run holds the 10 m GeoZarr map and,
+built from it, Parquet counts of changed pixels per Web Mercator tile
+(`lcc_counts_v1/`, with a `manifest.json` written last). Other folders, such as model
+experiments, are left alone.
+
+On each Collect LCC Events run, a monthly monitor lists the folder and takes the newest
+dated run whose counts manifest is published (`app/olmoearth/land_change.py`). It keeps
+the runs it has read in its state, so a new run becomes a job once, after any run it is
+still reading. No token is needed to read the map, and no setting changes each month.
+
+The deployment can set these environment values (in Gundi's infra, never in this public
 repository):
 
 | Setting | What it is |
 | --- | --- |
-| `OLMOEARTH_API_TOKEN` | The OlmoEarth API key monthly monitors read the global map with. A monthly monitor falls back to the token saved in its Authenticate action only when this is unset. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. |
-| `OLMOEARTH_GLOBAL_RESULT_ID` | The current month's global result. Set it to the new result each month; collection moves on to it once it has finished reading the previous one. |
+| `OLMOEARTH_API_TOKEN` | The connector's own OlmoEarth API key. Monthly monitors use it only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when it is unset. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. |
+| `OLMOEARTH_LAND_CHANGE_URL` | Where the runs are published. Defaults to the CDN above. |
+| `OLMOEARTH_LAND_CHANGE_RUN` | Optional. A run (`YYYYMMDD`) to read instead of the newest, to hold monitors on one run or roll back. Unset, monitors follow the newest run. |
+
+Listing the folder works because the CDN can read the whole bucket. If that ever stops,
+monitors report that no run is published, and `OLMOEARTH_LAND_CHANGE_RUN` keeps them going.
 
 The form asks only for the area, the change types, an optional cutoff date, thumbnails and
-the EarthRanger event type. Collect LCC Events reads the current result once, page by page;
-each month's map looks back over the same years, so a later result finds most changes
-again. A change it finds as it was sends nothing; one that differs (its dates, polygon,
-score or other model properties) updates its first event. Submit LCC Predictions
+the EarthRanger event type. Each month's map looks back over the same years, so a later run
+finds most changes again. A change it finds as it was sends nothing; one that differs (its
+dates, outline, pixel count or confidence) updates its first event. Submit LCC Predictions
 does nothing for a monthly monitor and logs nothing. Check Prediction Status names the
-current result and how far the monitor has read it.
+newest run and how far the monitor has read it.
+
+### How changes are found
+
+A monitor reads the counts of the level-16 tiles (about 600 m across at the equator) that
+overlap its area, reading only the Parquet footers and row groups that hold them. It keeps
+pixels at least 50% confident (the Land Change page's default), of the selected change types,
+starting on or after the cutoff date. Neighbouring tiles that saw the same change type
+become one detection:
+
+- **Outline:** its tiles, clipped to the area. Outlines are tile-sized; the GeoZarr map
+  could sharpen them to 10 m pixels later.
+- **Dates:** from the start of the earliest month a change started to the end of the latest
+  month one ended, capped at the run's last day of imagery. The counts give months for the
+  last 24 months and calendar years before that. They are sent as `ts_start`/`ts_end`, so
+  the events look the same as a weekly monitor's.
+- **Details:** `post_change`, what it replaced (`pre_change`), `changed_pixels`, the area in
+  km², the highest confidence bucket and the run it came from.
+
+Change types saved before the global map's names map onto them: `mining` is
+`new_mining_or_quarry`, `new_crop_field` is `new_agriculture`, and `water_expand` is
+`land_to_water`.
 
 Each event's OlmoEarth Link (`olmoearth_link`) opens the change on Studio's Land Change
-page, in the result it was found in: `land-change?prediction_result=<result>&when=<first
-month>..<last month>&at=<lon>,<lat>#15/<lat>/<lon>`. `at` opens the change's details, where
-Studio also asks for feedback, but only for a change the page's filters show, so the link
-always sets `when` and lowers `confidence` for a change scored below the page's default of
-50%. The page needs an OlmoEarth login while the global result is private. An update points
-the link at the newer result.
-
-A monthly monitor takes the change's dates from the polygon's `change_onset_time` (or
-`oe_start_time`) and `oe_end_time`, as Studio's Land Change page does, and sends them as
-`ts_start`/`ts_end`, so its events look the same as a weekly monitor's.
+page, in the run it was found in: `land-change?run=<run>&when=<first month>..<last
+month>&at=<lon>,<lat>#15/<lat>/<lon>`. `at` opens the change's details, where Studio also
+asks for feedback, but only for a change the page's filters show, so the link always sets
+`when` and lowers `confidence` for a change scored below the page's default of 50%. An
+update points the link at the newer run.
 
 ## Feedback from EarthRanger
 
@@ -406,7 +437,8 @@ Code every kind of monitor shares lives in `app/olmoearth/` and must not import 
 `app/actions/`. Code for one kind of monitor lives in `app/actions/`. Monthly monitors read
 OlmoEarth's global change map (`global_monitor.py`); weekly ones submit predictions
 (`tasked_monitor.py`). The global monitor is a subclass of the tasked one: it starts its
-own jobs, one per global result, and reads their polygons, and everything else is shared.
+own jobs, one per land change run, and builds their detections from the run's counts
+(`app/olmoearth/land_change.py`); everything else is shared.
 
 - `app/routers/actions.py`: shared HTTP routes for executing Gundi actions.
 - `app/actions/configurations.py`: partner form settings and validation.

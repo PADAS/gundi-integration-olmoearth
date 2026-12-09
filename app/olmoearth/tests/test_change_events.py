@@ -146,7 +146,7 @@ def test_shared_code_does_not_import_monitor_code():
 def land_change_context(run_id="run-1"):
     return replace(
         context(run_id, viewer_url="https://v.test/viewer/1"),
-        land_change_url="https://oe.test/land-change?prediction_result=r1",
+        land_change_url="https://oe.test/land-change?run=r1",
     )
 
 
@@ -154,7 +154,7 @@ def test_land_change_link_opens_the_change_in_its_months():
     details = build_event(detection(), land_change_context())["event_details"]
     link = details["olmoearth_link"]
     assert link.startswith(
-        "https://oe.test/land-change?prediction_result=r1&when=2026-09..2026-09&at=10.000"
+        "https://oe.test/land-change?run=r1&when=2026-09..2026-09&at=10.000"
     )
     # The page frames the change; the Land Change link wins over a viewer link.
     assert "#15/10.000" in link and "viewer" not in link

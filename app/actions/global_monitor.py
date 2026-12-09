@@ -1,70 +1,46 @@
 """A monthly monitor: read OlmoEarth's global land change map for the monitor's area.
 
 OlmoEarth runs the land change model over the whole world each month and publishes
-the result as a new Prediction Result. The deployment names the current one in
-OLMOEARTH_GLOBAL_RESULT_ID. A monthly monitor submits nothing: each new result
-becomes a job, read page by page like a tasked monitor's prediction, and everything
-from there (alerted changes, the outbox, updates, thumbnails) is the tasked
-monitor's own code.
+the map on its public CDN as a dated run (land_change.py). A monthly monitor submits
+nothing: it looks for the newest run, and each run it has not read becomes a job.
+The job's detections come from the run's counts of changed pixels in the monitor's
+area; everything from there (alerted changes, the outbox, updates, thumbnails) is
+the tasked monitor's own code.
 """
 
 from dataclasses import replace
-from typing import Optional
+from typing import Iterable, Optional
 
 from app import settings
+from app.olmoearth import land_change
 from app.olmoearth.change_events import EventContext
-from app.olmoearth.client import Feature
-from app.olmoearth.detection import (
-    CHANGE_DATE_PROPERTY,
-    CHANGE_END_PROPERTY,
-    Detection,
-    parse_change_date,
-)
-from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
+from app.olmoearth.detection import Detection
+from app.services.errors import IntegrationConfigurationError
 
-from .tasked_monitor import Monitor, detection_from_feature
+from . import tasked_monitor
+from .tasked_monitor import Monitor
 from .tasked_state import ACTIVE_JOB_STATUSES, STATE_ACTION, Job, JobStatus, MonitorState
 
 # Marks a monitor's saved state as a monthly one, so state a tasked monitor saved is
 # never read as if it were.
 GLOBAL_SOURCE = "global_land_change"
-# The events' model_id: the global map's model is not named on its result.
+# The events' model_id: the global map's model is not named on its runs.
 GLOBAL_MODEL = "olmoearth-global-land-change"
-# Where the global map's polygons keep the change's dates, as Studio's Land Change
-# page reads them: the start is the change's onset, or failing that the start of its
-# window; the end is the end of its window.
-GLOBAL_START_PROPERTIES = ("change_onset_time", "oe_start_time")
-GLOBAL_END_PROPERTY = "oe_end_time"
 
 
-def global_detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
-    """The detection a global map polygon holds if the job monitors it, else None.
-
-    The change window goes into ``ts_start``/``ts_end``, where a tasked result keeps
-    it, so events and thumbnails read the same properties from either kind.
-    """
-    detection = detection_from_feature(feature, job, GLOBAL_START_PROPERTIES)
-    if detection is None:
-        return None
-    properties = detection.properties
-    properties[CHANGE_DATE_PROPERTY] = detection.changed_on.isoformat()
-    if properties.get(GLOBAL_END_PROPERTY):
-        end = parse_change_date(properties[GLOBAL_END_PROPERTY])
-        properties[CHANGE_END_PROPERTY] = end.isoformat()
-    return detection
-
-
-def current_result_id() -> str:
-    result_id = settings.OLMOEARTH_GLOBAL_RESULT_ID
-    if not result_id:
-        raise IntegrationConfigurationError(
-            "No global land change result is set for this deployment "
-            "(OLMOEARTH_GLOBAL_RESULT_ID), so monthly monitors have nothing to read."
-        )
-    return result_id
+async def current_run() -> land_change.LandChangeRun:
+    """The run monitors read: the pinned one, else the newest published."""
+    return await land_change.find_run(
+        settings.OLMOEARTH_LAND_CHANGE_URL, settings.OLMOEARTH_LAND_CHANGE_RUN
+    )
 
 
 class GlobalMonitor(Monitor):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # A run's detections in the monitor's area, read once per collect run.
+        self._detections: dict[str, list[Detection]] = {}
+
     async def load(self):
         identity = {"base_url": self.api.base_url, "source": GLOBAL_SOURCE}
         await self._load_state(identity)
@@ -81,102 +57,106 @@ class GlobalMonitor(Monitor):
         return {"status": "not_used_for_monthly"}
 
     def _project_url(self, _project_id=None) -> str:
-        """The global map on Studio's Land Change page."""
-        return self._land_change_url(settings.OLMOEARTH_GLOBAL_RESULT_ID)
+        """The run the monitor read last, on Studio's Land Change page."""
+        jobs = self.state.jobs if hasattr(self, "state") else []
+        return self._land_change_url(jobs[-1].result_id if jobs else None)
 
-    def _land_change_url(self, result_id: Optional[str]) -> str:
-        # Studio serves its pages from the API's own origin. The page needs a login
-        # while the global result is private.
-        query = f"?prediction_result={result_id}" if result_id else ""
+    def _land_change_url(self, run_id: Optional[str]) -> str:
+        # Studio serves its pages from the API's own origin.
+        query = f"?run={run_id}" if run_id else ""
         return f"{self.api.base_url}/land-change{query}"
 
     def _event_context(self, job: Job) -> EventContext:
-        # Each event links to its change on the Land Change page, in the result it
-        # was found in.
+        # Each event links to its change on the Land Change page, in the run it was
+        # found in.
         return replace(
             super()._event_context(job), land_change_url=self._land_change_url(job.result_id)
         )
 
-    def _detection(self, feature: Feature, job: Job) -> Optional[Detection]:
-        return global_detection_from_feature(feature, job)
-
     async def _start_next_job(self) -> None:
-        """Make the current global result a job, once, after any earlier one is read.
+        """Make the newest run a job, once, after any earlier one is read.
 
-        A new monitor starts from the current result, as a new tasked monitor starts
-        from its next prediction. Each result looks back over the same years, so the
-        changes a later one finds again update their first events.
+        A new monitor starts from the newest run, as a new tasked monitor starts from
+        its next prediction. Each run looks back over the same years, so the changes
+        a later one finds again update their first events.
         """
-        result_id = current_result_id()
-        if any(
-            job.status in ACTIVE_JOB_STATUSES or job.result_id == result_id
-            for job in self.state.jobs
-        ):
+        if any(job.status in ACTIVE_JOB_STATUSES for job in self.state.jobs):
             return
-        try:
-            result = await self.api.get_prediction_result(result_id)
-        except IntegrationBadResponseError as exc:
-            if exc.status_code in (403, 404):
-                raise IntegrationConfigurationError(
-                    f"The global land change result {result_id} does not exist, or the "
-                    "OlmoEarth token cannot read it. Check OLMOEARTH_GLOBAL_RESULT_ID and "
-                    "the token."
-                ) from exc
-            raise
-        if "mvt" not in result.file_formats:
-            raise IntegrationConfigurationError(
-                f"The global land change result {result_id} has no polygons to read."
-            )
-        times = result.result_metadata
+        run = await current_run()
+        if any(job.result_id == run.id for job in self.state.jobs):
+            return
         self.state.jobs.append(
             Job(
-                name=f"global:{result_id}",
+                name=f"land-change:{run.id}",
                 submitted_at=self.now,
-                prediction_id=result.prediction_id or result_id,
-                reference_time=(times and times.end_datetime) or self.now.isoformat(),
+                prediction_id=run.id,
+                reference_time=run.run_date.isoformat(),
                 model_id=GLOBAL_MODEL,
                 selected_types=self.config.selected_types,
                 include_thumbnails=self.config.include_thumbnails,
                 area_of_interest=self.config.area_of_interest,
                 changes_since=self.config.changes_since,
-                result_id=result_id,
+                result_id=run.id,
                 status=JobStatus.COLLECTING,
             )
         )
         await self.save()
 
     async def _ready_for_paging(self, job: Job) -> bool:
-        # A published result is complete; there is no prediction to wait for.
+        # A published run is complete; there is nothing to wait for.
         self.olmoearth_status = "completed"
         return job.status == JobStatus.COLLECTING
 
+    async def _run_detections(self, job: Job) -> list[Detection]:
+        if job.result_id not in self._detections:
+            base_url = settings.OLMOEARTH_LAND_CHANGE_URL
+            run = await land_change.find_run(base_url, job.result_id)
+            self._detections[job.result_id] = await land_change.read_detections(
+                base_url,
+                run,
+                job.area_of_interest or self.config.area_of_interest,
+                job.selected_types,
+                job.changes_since,
+            )
+        return self._detections[job.result_id]
+
+    async def _read_page(self, job: Job) -> Optional[tuple[Iterable[Detection], int, bool]]:
+        detections = await self._run_detections(job)
+        page = detections[job.offset : job.offset + tasked_monitor.FEATURE_PAGE_SIZE]
+        return page, len(page), job.offset + len(page) >= len(detections)
+
     async def status(self) -> dict:
-        """Which global result the monitor is on, without changing anything."""
+        """Which run the monitor is on, without changing anything."""
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
         state = MonitorState.parse_obj(raw) if raw else None
-        current = settings.OLMOEARTH_GLOBAL_RESULT_ID
-        job = state and next(
-            (j for j in reversed(state.jobs) if j.result_id == current), None
+        run, next_step = None, None
+        try:
+            run = await current_run()
+        except IntegrationConfigurationError as exc:
+            next_step = exc.message
+        job = run and state and next(
+            (j for j in reversed(state.jobs) if j.result_id == run.id), None
         )
-        if not current:
-            next_step = "No global result is set for this deployment."
+        if run is None:
+            pass
         elif job is None:
-            next_step = "The next Collect LCC Events run starts reading the current result."
+            next_step = "The next Collect LCC Events run starts reading the newest run."
         elif job.status in ACTIVE_JOB_STATUSES:
-            next_step = "Collect LCC Events is reading the current result."
+            next_step = "Collect LCC Events is reading the newest run."
         elif job.status != JobStatus.COMPLETE:
             next_step = (
-                f"Reading the current result stopped ({job.status.value}): {job.error} "
-                "It is not read again; the next month's result is read once it is published."
+                f"Reading the newest run stopped ({job.status.value}): {job.error} "
+                "It is not read again; the next run is read once it is published."
             )
         else:
-            next_step = "The current result is read. The next month's result is read once it is published."
+            next_step = "The newest run is read. The next run is read once it is published."
         return {
-            "global_result_id": current,
+            "land_change_run": run and run.id,
+            "land_change_run_date": run and run.run_date.isoformat(),
             "monitor_status": job.status.value if job else None,
             "offset": job.offset if job else 0,
             "error": job.error if job else None,
-            "results_read": len(state.jobs) if state else 0,
+            "runs_read": len(state.jobs) if state else 0,
             "next_step": next_step,
-            "olmoearth_land_change_url": self._project_url(),
+            "olmoearth_land_change_url": self._land_change_url(run and run.id),
         }

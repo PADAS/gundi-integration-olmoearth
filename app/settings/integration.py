@@ -1,14 +1,20 @@
 # Add your integration-specific settings here
 from .base import env
 
-# The OlmoEarth API token monthly monitors read the global map with. Set it in the
+# The connector's own OlmoEarth API token. Monthly monitors read the land change map
+# without one; they use this to find and render satellite thumbnails. Set it in the
 # deployment's environment (a secret), never in this repository: the repository is
 # public. It is shared by every organization, so it is never used in an integration's
 # own projects (handlers.api_token). Unset, a monthly monitor falls back to the token
 # saved in its Authenticate action.
 OLMOEARTH_API_TOKEN = env.str("OLMOEARTH_API_TOKEN", None)
 
-# The Prediction Result of the current month's global land change map. OlmoEarth
-# publishes a new result each month; changing this value is how monthly monitors move
-# on to it. Unset, monthly monitors have nothing to read and report so.
-OLMOEARTH_GLOBAL_RESULT_ID = env.str("OLMOEARTH_GLOBAL_RESULT_ID", None)
+# Where OlmoEarth publishes the global land change map, one dated folder per monthly
+# run (app/olmoearth/land_change.py). Public: no account or token is needed.
+OLMOEARTH_LAND_CHANGE_URL = env.str(
+    "OLMOEARTH_LAND_CHANGE_URL", "https://data-cdn.olmoearth.allenai.org/land-change"
+).rstrip("/")
+
+# A run (its folder's name, YYYYMMDD) for monthly monitors to read instead of the
+# newest, to hold them on one run or roll back. Unset, they follow the newest run.
+OLMOEARTH_LAND_CHANGE_RUN = env.str("OLMOEARTH_LAND_CHANGE_RUN", None)

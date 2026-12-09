@@ -158,24 +158,6 @@ class PredictionResult(pydantic.BaseModel):
     file_formats: List[str] = pydantic.Field(default_factory=list)
 
 
-class ResultTimes(pydantic.BaseModel):
-    end_datetime: Optional[str] = None
-
-
-class GlobalResult(PredictionResult):
-    """A Prediction Result read on its own, as the global land change map is."""
-
-    prediction_id: Optional[str] = None
-    result_metadata: Optional[ResultTimes] = None
-
-    class Config:
-        extra = "allow"
-
-
-class GlobalResultResponse(_Records):
-    records: List[GlobalResult] = pydantic.Field(default_factory=list)
-
-
 class Prediction(pydantic.BaseModel):
     id: str
     name: Optional[str] = None
@@ -431,10 +413,6 @@ class OlmoEarthClient:
         return self._one(
             ModelResponse, await self._request("GET", path, attempts=attempts), path
         )
-
-    async def get_prediction_result(self, result_id: str) -> GlobalResult:
-        path = f"/api/v1/prediction-results/{result_id}"
-        return self._one(GlobalResultResponse, await self._request("GET", path), path)
 
     FEEDBACK_PATH = "/api/v1/prediction-feedback"
 

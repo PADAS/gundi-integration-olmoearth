@@ -1,4 +1,4 @@
-"""Monthly monitors read the global land change map instead of submitting predictions."""
+"""Monthly monitors read the global land change map from its CDN instead of submitting predictions."""
 
 import datetime as dt
 from types import SimpleNamespace
@@ -14,14 +14,16 @@ from app.actions.configurations import AuthenticateConfig, PullEventsConfig
 from app.actions.global_monitor import GLOBAL_MODEL, GlobalMonitor
 from app.actions.handlers import api_token, collect_was_idle, monitor_for, submit_was_idle
 from app.actions.tasked_monitor import Monitor
-from app.olmoearth import client
-from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
+from app.olmoearth import client, land_change
+from app.olmoearth.detection import Detection
+from app.services.errors import IntegrationConfigurationError
 
-from .test_olmoearth import AREA, MemoryState, page
+from .test_olmoearth import AREA, MemoryState
 
 NOW = dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc)
 RESULT = "11111111-1111-1111-1111-111111111111"
-NEXT_RESULT = "22222222-2222-2222-2222-222222222222"
+RUN = "20261201"
+NEXT_RUN = "20270101"
 
 
 @pytest.fixture
@@ -36,51 +38,72 @@ def store():
     return MemoryState()
 
 
+class Cdn:
+    """Stands in for the land change CDN: published runs and their detections."""
+
+    def __init__(self):
+        self.newest = RUN
+        self.detections = {RUN: [], NEXT_RUN: []}
+        self.reads = []
+
+    def run(self, run_id):
+        return land_change.LandChangeRun(
+            id=run_id, run_date=dt.date(2026, 11, 22), manifest={}
+        )
+
+    async def find_run(self, base_url, pinned=None):
+        run_id = pinned or self.newest
+        if run_id is None:
+            raise IntegrationConfigurationError(f"No land change run is published at {base_url}/.")
+        return self.run(run_id)
+
+    async def read_detections(self, base_url, run, area, selected_types, changes_since=None):
+        self.reads.append(run.id)
+        wanted = land_change.wanted_change_types(selected_types)
+        return [d for d in self.detections[run.id] if d.change_type in wanted]
+
+
 @pytest.fixture(autouse=True)
-def current_result(monkeypatch):
-    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", RESULT)
+def cdn(monkeypatch):
+    cdn = Cdn()
+    monkeypatch.setattr(land_change, "find_run", cdn.find_run)
+    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
+    monkeypatch.setattr(settings, "OLMOEARTH_LAND_CHANGE_RUN", None)
     monkeypatch.setattr(monitor_module, "FEATURE_PAGE_SIZE", 2)
     monkeypatch.setattr(monitor_module, "PAGES_PER_POLL", 1)
     monkeypatch.setattr(monitor_module, "log_action_activity", AsyncMock())
-
-
-def global_result(result_id=RESULT, formats=("mvt", "png")):
-    return client.GlobalResult(
-        id=result_id,
-        prediction_id=f"prediction-of-{result_id[:4]}",
-        file_formats=list(formats),
-        result_metadata={
-            "start_datetime": "2024-11-01T00:00:00Z",
-            "end_datetime": "2026-11-22T00:00:00Z",
-        },
-    )
+    return cdn
 
 
 @pytest.fixture
 def api():
     api = AsyncMock(spec=client.OlmoEarthClient)
     api.base_url = "https://example.test"
-    api.get_prediction_result.side_effect = lambda result_id: global_result(result_id)
-    api.search_features.return_value = page([])
     return api
 
 
-def global_feature(fid="g1", change_type="mining", onset="2026-08-14", end="2026-10-31",
-                   pre_change=("forest_loss",)):
-    """A global map polygon: no ts_start/ts_end, only Studio's date properties."""
-    properties = {
-        "post_change": change_type,
-        "pre_change": list(pre_change),
-        "oe_start_time": "2026-08-01T00:00:00Z",
-        "oe_area_sq_km": 0.02,
-        "change_score_max_num": 200,
-    }
-    if onset:
-        properties["change_onset_time"] = f"{onset}T00:00:00Z"
-    if end:
-        properties["oe_end_time"] = f"{end}T00:00:00Z"
-    return client.Feature.parse_obj(
-        {"id": fid, "type": "Feature", "geometry": AREA, "properties": properties}
+def detection(fid="a", change_type="new_mining_or_quarry", start="2026-08-01",
+              end="2026-10-31", pixels=10, pre_change=("forest_loss",), x=10.5):
+    """A detection as land_change builds one from the counts."""
+    return Detection(
+        id=f"{change_type}:16-{fid}",
+        geometry={
+            "type": "Polygon",
+            "coordinates": [[[x, 10.4], [x + .01, 10.4], [x + .01, 10.41], [x, 10.41], [x, 10.4]]],
+        },
+        change_type=change_type,
+        changed_on=dt.date.fromisoformat(start),
+        properties={
+            "post_change": change_type,
+            "pre_change": list(pre_change),
+            "ts_start": start,
+            "ts_end": end,
+            "changed_pixels": pixels,
+            "confidence_pct": 80,
+            "change_score_max_num": 204,
+            "oe_area_sq_km": pixels / 10000,
+            "oe_land_change_run": RUN,
+        },
     )
 
 
@@ -137,63 +160,59 @@ async def test_monthly_monitor_submits_nothing(config, api, store):
 
 
 @pytest.mark.asyncio
-async def test_collect_reads_the_current_result_once(config, api, store):
-    api.search_features.return_value = page([global_feature()])
+async def test_collect_reads_the_newest_run_once(config, api, store, cdn):
+    cdn.detections[RUN] = [detection()]
     monitor = make_monitor(config, api, store)
     result = await monitor.collect()
     assert result["events_sent"] == 1
-    assert api.search_features.call_args.args[0] == RESULT
     (job,) = monitor.state.jobs
-    assert (job.result_id, job.model_id) == (RESULT, GLOBAL_MODEL)
-    assert job.prediction_id == "prediction-of-1111"
-    assert job.reference_time == "2026-11-22T00:00:00Z"
+    assert (job.result_id, job.prediction_id, job.model_id) == (RUN, RUN, GLOBAL_MODEL)
+    assert job.reference_time == "2026-11-22"
     event = monitor.sender.send.call_args.args[0][0]
     details = event["event_details"]
     # The change window, where events and thumbnails read it for either kind.
-    assert details["ts_start"] == "2026-08-14" and details["ts_end"] == "2026-10-31"
-    assert event["recorded_at"].startswith("2026-08-14")
+    assert details["ts_start"] == "2026-08-01" and details["ts_end"] == "2026-10-31"
+    assert event["recorded_at"].startswith("2026-08-01")
     assert details["oe_end_time"] == "2026-10-31T00:00:00+00:00"
-    assert details["prediction_id"] == "prediction-of-1111"
-    assert details["model_id"] == GLOBAL_MODEL
-    # The change on Studio's Land Change page, in the result it was found in.
+    assert details["area_sq_km"] == 0.001
+    assert details["prediction_id"] == RUN and details["model_id"] == GLOBAL_MODEL
+    # The change on Studio's Land Change page, in the run it was found in.
     assert details["olmoearth_link"].startswith(
-        f"https://example.test/land-change?prediction_result={RESULT}"
-        "&when=2026-08..2026-10&at=10.5"
+        f"https://example.test/land-change?run={RUN}&when=2026-08..2026-10&at=10.5"
     )
-    # A short page completes the result; the next run has nothing to do.
+    # A short page completes the run; the next collect has nothing to do.
     assert job.status == "complete"
-    api.get_prediction_result.reset_mock()
     later = await make_monitor(config, api, store, NOW + dt.timedelta(hours=4)).collect()
     assert collect_was_idle(later)
-    api.get_prediction_result.assert_not_called()
+    assert cdn.reads == [RUN]
+    api.search_features.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_next_month_updates_the_first_event(config, api, store, monkeypatch):
-    api.search_features.return_value = page([global_feature()])
+async def test_next_month_updates_the_first_event(config, api, store, cdn):
+    cdn.detections[RUN] = [detection()]
     await make_monitor(config, api, store).collect()
     # The next month's map finds the change again, grown into November.
-    api.search_features.return_value = page([global_feature(end="2026-11-30")])
-    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", NEXT_RESULT)
+    cdn.detections[NEXT_RUN] = [detection(end="2026-11-30", pixels=25)]
+    cdn.newest = NEXT_RUN
     later = make_monitor(config, api, store, NOW + dt.timedelta(days=30))
     result = await later.collect()
     assert result["events_sent"] == 0 and result["events_updated"] == 1
     event_id, changes = later.sender.update.call_args.args
     assert event_id == "gundi-0"
-    assert changes["event_details"]["prediction_result_id"] == NEXT_RESULT
-    assert f"prediction_result={NEXT_RESULT}" in changes["event_details"]["olmoearth_link"]
-    assert [job.result_id for job in later.state.jobs] == [RESULT, NEXT_RESULT]
+    assert changes["event_details"]["prediction_result_id"] == NEXT_RUN
+    assert f"run={NEXT_RUN}" in changes["event_details"]["olmoearth_link"]
+    assert [job.result_id for job in later.state.jobs] == [RUN, NEXT_RUN]
 
 
 @pytest.mark.asyncio
-async def test_next_month_leaves_an_unchanged_change_and_its_answer(config, api, store, monkeypatch):
+async def test_next_month_leaves_an_unchanged_change_and_its_answer(config, api, store, cdn):
     # Each month's map looks back over the same years. A change it finds again as it
     # was sends nothing, so the answer a user gave on its event stays.
-    api.search_features.return_value = page([global_feature()])
+    cdn.detections[RUN] = cdn.detections[NEXT_RUN] = [detection()]
     await make_monitor(config, api, store).collect()
-    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", NEXT_RESULT)
+    cdn.newest = NEXT_RUN
     later = make_monitor(config, api, store, NOW + dt.timedelta(days=30))
-    later.sender.update = AsyncMock()
     result = await later.collect()
     assert result["events_sent"] == 0 and result["events_updated"] == 0
     later.sender.update.assert_not_awaited()
@@ -201,56 +220,43 @@ async def test_next_month_leaves_an_unchanged_change_and_its_answer(config, api,
 
 
 @pytest.mark.asyncio
-async def test_a_new_result_waits_for_the_one_being_read(config, api, store, monkeypatch):
-    # A full page: the first result is not finished after one run.
-    api.search_features.return_value = page([global_feature("a"), global_feature("b")])
+async def test_a_new_run_waits_for_the_one_being_read(config, api, store, cdn):
+    # A full page: the first run is not finished after one collect.
+    cdn.detections[RUN] = [detection("a"), detection("b", x=10.7), detection("c", x=10.9)]
     await make_monitor(config, api, store).collect()
-    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", NEXT_RESULT)
+    cdn.newest = NEXT_RUN
     monitor = make_monitor(config, api, store)
+    result = await monitor.collect()
+    assert [job.result_id for job in monitor.state.jobs] == [RUN]
+    # The rest of the first run, read on from where the last collect stopped.
+    assert result["events_sent"] == 1 and monitor.state.jobs[0].status == "complete"
+    assert cdn.reads == [RUN, RUN]
     await monitor.collect()
-    assert [job.result_id for job in monitor.state.jobs] == [RESULT]
+    assert [job.result_id for job in monitor.state.jobs] == [RUN, NEXT_RUN]
 
 
 @pytest.mark.asyncio
-async def test_change_without_an_onset_starts_with_its_window(config, api, store):
-    api.search_features.return_value = page([global_feature(onset=None, end=None)])
-    monitor = make_monitor(config, api, store)
-    await monitor.collect()
-    details = monitor.sender.send.call_args.args[0][0]["event_details"]
-    assert details["ts_start"] == "2026-08-01" and "ts_end" not in details
-
-
-@pytest.mark.asyncio
-async def test_unmonitored_change_types_are_skipped(config, api, store):
-    api.search_features.return_value = page([global_feature(change_type="new_road")])
+async def test_unmonitored_change_types_are_skipped(config, api, store, cdn):
+    cdn.detections[RUN] = [detection(change_type="new_road")]
     monitor = make_monitor(config, api, store)
     assert (await monitor.collect())["events_sent"] == 0
 
 
 @pytest.mark.asyncio
-async def test_no_result_set_is_a_configuration_error(config, api, store, monkeypatch):
-    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", None)
-    with pytest.raises(IntegrationConfigurationError, match="OLMOEARTH_GLOBAL_RESULT_ID"):
+async def test_no_published_run_is_a_configuration_error(config, api, store, cdn):
+    cdn.newest = None
+    with pytest.raises(IntegrationConfigurationError, match="No land change run"):
         await make_monitor(config, api, store).collect()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [403, 404])
-async def test_unreadable_result_names_the_setting(config, api, store, status):
-    api.get_prediction_result.side_effect = IntegrationBadResponseError(
-        "no", status_code=status
-    )
-    with pytest.raises(IntegrationConfigurationError, match="OLMOEARTH_GLOBAL_RESULT_ID"):
-        await make_monitor(config, api, store).collect()
-    assert store.value == {} or not store.value.get("jobs")
-
-
-@pytest.mark.asyncio
-async def test_result_without_polygons_is_refused(config, api, store):
-    api.get_prediction_result.side_effect = None
-    api.get_prediction_result.return_value = global_result(formats=("png",))
-    with pytest.raises(IntegrationConfigurationError, match="no polygons"):
-        await make_monitor(config, api, store).collect()
+async def test_a_pinned_run_is_read(config, api, store, cdn, monkeypatch):
+    cdn.detections[NEXT_RUN] = [detection()]
+    cdn.newest = NEXT_RUN
+    monkeypatch.setattr(settings, "OLMOEARTH_LAND_CHANGE_RUN", RUN)
+    monitor = make_monitor(config, api, store)
+    await monitor.collect()
+    assert [job.result_id for job in monitor.state.jobs] == [RUN]
 
 
 @pytest.mark.asyncio
@@ -261,17 +267,23 @@ async def test_state_of_a_tasked_monitor_needs_a_reset(config, api, store):
 
 
 @pytest.mark.asyncio
-async def test_status_names_the_current_result(config, api, store):
+async def test_status_names_the_newest_run(config, api, store, cdn):
     monitor = make_monitor(config, api, store)
     before = await monitor.status()
-    assert before["global_result_id"] == RESULT and before["monitor_status"] is None
-    api.search_features.return_value = page([global_feature()])
+    assert before["land_change_run"] == RUN and before["monitor_status"] is None
+    assert before["land_change_run_date"] == "2026-11-22"
+    cdn.detections[RUN] = [detection()]
     await monitor.collect()
     after = await make_monitor(config, api, store).status()
     assert after["monitor_status"] == "complete"
-    assert after["olmoearth_land_change_url"] == (
-        f"https://example.test/land-change?prediction_result={RESULT}"
-    )
+    assert after["olmoearth_land_change_url"] == f"https://example.test/land-change?run={RUN}"
+
+
+@pytest.mark.asyncio
+async def test_status_without_a_published_run_says_so(config, api, store, cdn):
+    cdn.newest = None
+    status = await make_monitor(config, api, store).status()
+    assert status["land_change_run"] is None and "No land change run" in status["next_step"]
 
 
 def test_deployment_token_comes_first(monkeypatch):
@@ -317,8 +329,8 @@ def test_monthly_monitors_read_the_global_map_with_weekly_offered(config, monkey
 
 
 @pytest.mark.asyncio
-async def test_lists_reach_the_event_as_text(config, api, store):
-    api.search_features.return_value = page([global_feature(pre_change=("forest_loss", "bare"))])
+async def test_lists_reach_the_event_as_text(config, api, store, cdn):
+    cdn.detections[RUN] = [detection(pre_change=("forest_loss", "bare"))]
     monitor = make_monitor(config, api, store)
     await monitor.collect()
     details = monitor.sender.send.call_args.args[0][0]["event_details"]
@@ -326,23 +338,23 @@ async def test_lists_reach_the_event_as_text(config, api, store):
 
 
 @pytest.mark.asyncio
-async def test_status_says_when_reading_a_result_stopped(config, api, store):
+async def test_status_says_when_reading_a_run_stopped(config, api, store):
     monitor = make_monitor(config, api, store)
     await monitor.load()
     await monitor._start_next_job()
-    monitor.state.jobs[0].status = "needs_export"
-    monitor.state.jobs[0].error = "Result exceeds the feature search window."
+    monitor.state.jobs[0].status = "failed"
+    monitor.state.jobs[0].error = "Gundi refused the page."
     await monitor.save()
     status = await make_monitor(config, api, store).status()
-    assert "stopped (needs_export)" in status["next_step"]
-    assert "feature search window" in status["next_step"]
+    assert "stopped (failed)" in status["next_step"]
+    assert "Gundi refused the page" in status["next_step"]
 
 
 @pytest.mark.asyncio
-async def test_unset_result_still_delivers_waiting_thumbnails(config, api, store, monkeypatch):
+async def test_no_run_still_delivers_waiting_thumbnails(config, api, store, cdn):
     monitor = make_monitor(config, api, store)
     monitor.deliver_thumbnails = AsyncMock(return_value=2)
-    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", None)
-    with pytest.raises(IntegrationConfigurationError, match="OLMOEARTH_GLOBAL_RESULT_ID"):
+    cdn.newest = None
+    with pytest.raises(IntegrationConfigurationError, match="No land change run"):
         await monitor.collect()
     monitor.deliver_thumbnails.assert_awaited_once()

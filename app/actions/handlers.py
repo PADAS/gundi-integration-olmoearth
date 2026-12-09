@@ -59,8 +59,9 @@ def get_monitor_config(integration) -> PullEventsConfig:
 def api_token(integration, auth_config=None, reads_global_map=False) -> str:
     """The OlmoEarth token for one action.
 
-    A monthly monitor reads OlmoEarth's own global map, so it uses the deployment's
-    token (OLMOEARTH_API_TOKEN) when one is set. Every other action works in the
+    A monthly monitor reads the public land change map and needs a token only for
+    satellite thumbnails, so it uses the deployment's token (OLMOEARTH_API_TOKEN)
+    when one is set. Every other action works in the
     integration's own OlmoEarth projects and uses only the token saved in its
     Authenticate action: the deployment's token is shared by every organization, so
     it must never list or submit to one organization's projects for another.

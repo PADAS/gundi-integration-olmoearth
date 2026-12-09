@@ -3,4 +3,5 @@
 # (respx, pytest plugins, ...) go in requirements-test.in instead.
 
 pillow~=11.3
+pyarrow~=21.0
 shapely~=2.0.7

@@ -7,7 +7,7 @@ import asyncio
 import calendar
 import logging
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional, Union
+from typing import Iterable, Optional, Union
 
 from app.olmoearth.change_events import EventContext, event_alert_key, plan_events
 from app.olmoearth.client import (
@@ -1003,15 +1003,16 @@ class Monitor:
         """Start a job the monitor finds for itself. A tasked monitor's jobs come
         from submit() instead."""
 
-    async def _collect_page(self, job: Job) -> list[dict]:
-        """Read, stage and deliver one page; return the events sent."""
+    async def _read_page(self, job: Job) -> Optional[tuple[Iterable[Detection], int, bool]]:
+        """The detections of the job's next page, how many records the page read and
+        whether it was the last; None if the job stopped instead."""
         if job.offset >= RESULT_WINDOW:
             await self._stop_job(
                 job,
                 JobStatus.NEEDS_EXPORT,
                 "Result reaches the 10,000-feature search window; completeness requires an export or a smaller AOI.",
             )
-            return []
+            return None
         query = build_feature_query(self.config, job, job.offset)
         response = await self.api.search_features(job.result_id, query)
         if response.meta.total is not None and response.meta.total > RESULT_WINDOW:
@@ -1020,15 +1021,24 @@ class Monitor:
                 JobStatus.NEEDS_EXPORT,
                 "Result exceeds the feature search window; use a smaller AOI or export.",
             )
-            return []
-        # A working copy: an invalid page leaves the committed alerts untouched.
-        alerts = {key: record.copy(deep=True) for key, record in self.state.alerts.items()}
-        context = self._event_context(job)
+            return None
         detections = (
             detection
             for feature in response.records
             if (detection := self._detection(feature, job))
         )
+        # A short page proves exhaustion. ES totals can be lower bounds at 10,000.
+        return detections, len(response.records), len(response.records) < query.limit
+
+    async def _collect_page(self, job: Job) -> list[dict]:
+        """Read, stage and deliver one page; return the events sent."""
+        page = await self._read_page(job)
+        if page is None:
+            return []
+        detections, read, complete = page
+        # A working copy: an invalid page leaves the committed alerts untouched.
+        alerts = {key: record.copy(deep=True) for key, record in self.state.alerts.items()}
+        context = self._event_context(job)
         try:
             events, updates = plan_events(detections, context, alerts)
         except InvalidDetectionError as exc:
@@ -1043,9 +1053,8 @@ class Monitor:
             job_name=job.name,
             events=events,
             updates=updates,
-            next_offset=job.offset + len(response.records),
-            # A short page proves exhaustion. ES totals can be lower bounds at 10,000.
-            complete=len(response.records) < query.limit,
+            next_offset=job.offset + read,
+            complete=complete,
         )
         if events or updates:
             # Persist the payload before sending; a page with nothing to send is
