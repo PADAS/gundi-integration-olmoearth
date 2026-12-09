@@ -260,15 +260,17 @@ async def test_status_names_the_current_result(config, api, store):
 def test_deployment_token_comes_first(monkeypatch):
     integration = SimpleNamespace(configurations=[])
     monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", "deployment-token")
-    assert api_token(integration) == "deployment-token"
-    # Authenticate checks the token it was given.
+    assert api_token(integration, reads_global_map=True) == "deployment-token"
+    # Authenticate checks the token it was given, or else the deployment's.
     given = AuthenticateConfig(api_token=SecretStr("given"))
     assert api_token(integration, given) == "given"
     assert api_token(integration, AuthenticateConfig()) == "deployment-token"
 
 
-def test_without_a_deployment_token_the_saved_one_is_used(monkeypatch):
-    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", None)
+def test_the_deployment_token_never_acts_in_an_integrations_own_projects(monkeypatch):
+    # Listing projects and models, and weekly monitors, use only the saved token:
+    # the deployment's is shared by every organization.
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", "deployment-token")
     monkeypatch.setattr(
         handlers, "get_auth_config", lambda integration: AuthenticateConfig(api_token=SecretStr("saved"))
     )
@@ -276,6 +278,17 @@ def test_without_a_deployment_token_the_saved_one_is_used(monkeypatch):
     monkeypatch.setattr(handlers, "get_auth_config", lambda integration: AuthenticateConfig())
     with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
         api_token(object())
+
+
+def test_without_a_deployment_token_the_saved_one_is_used(monkeypatch):
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", None)
+    monkeypatch.setattr(
+        handlers, "get_auth_config", lambda integration: AuthenticateConfig(api_token=SecretStr("saved"))
+    )
+    assert api_token(object(), reads_global_map=True) == "saved"
+    monkeypatch.setattr(handlers, "get_auth_config", lambda integration: AuthenticateConfig())
+    with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
+        api_token(object(), reads_global_map=True)
 
 
 def er_event(answer="No", prediction="prediction-of-1111", event_id="gundi-0"):

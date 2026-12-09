@@ -21,12 +21,13 @@ from .core import (
 
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
-    # The deployment's OLMOEARTH_API_TOKEN is used when it is set; this field is only
-    # for a monitor that has to use a token of its own, such as in testing.
+    # Monthly monitors read the global map with the deployment's OLMOEARTH_API_TOKEN
+    # when it is set. Everything that works in the integration's own OlmoEarth
+    # projects (the project and model lists, weekly monitors) needs this token.
     api_token: Optional[pydantic.SecretStr] = FieldWithUIOptions(
         None,
         title="OlmoEarth API token (optional)",
-        description="Leave empty to use the connector's own token.",
+        description="Monthly monitors can leave this empty and use the connector's own token. Weekly monitors need a token of your own.",
         ui_options=UIOptions(widget="password"),
     )
 

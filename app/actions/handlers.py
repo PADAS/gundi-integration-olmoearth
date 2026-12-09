@@ -56,26 +56,35 @@ def get_monitor_config(integration) -> PullEventsConfig:
     return PullEventsConfig.parse_obj(saved.data)
 
 
-def api_token(integration, auth_config=None) -> str:
-    """The token the deployment sets, or else the one saved in Authenticate.
+def api_token(integration, auth_config=None, reads_global_map=False) -> str:
+    """The OlmoEarth token for one action.
 
-    A token entered in an Authenticate run being tested is used first, so that run
-    checks the token it was given."""
-    if auth_config is None and settings.OLMOEARTH_API_TOKEN:
+    A monthly monitor reads OlmoEarth's own global map, so it uses the deployment's
+    token (OLMOEARTH_API_TOKEN) when one is set. Every other action works in the
+    integration's own OlmoEarth projects and uses only the token saved in its
+    Authenticate action: the deployment's token is shared by every organization, so
+    it must never list or submit to one organization's projects for another.
+
+    An Authenticate run checks the token it was given; given none, it checks the
+    deployment's, which is what its monthly monitor will use.
+    """
+    if reads_global_map and settings.OLMOEARTH_API_TOKEN:
         return settings.OLMOEARTH_API_TOKEN
-    auth_config = auth_config or get_auth_config(integration)
-    if auth_config.api_token is None:
-        if settings.OLMOEARTH_API_TOKEN:
-            return settings.OLMOEARTH_API_TOKEN
-        raise IntegrationConfigurationError(
-            "No OlmoEarth API token is set for this deployment or this integration."
-        )
-    return auth_config.api_token.get_secret_value()
+    testing = auth_config is not None
+    saved = (auth_config or get_auth_config(integration)).api_token
+    if saved is not None:
+        return saved.get_secret_value()
+    if (testing or reads_global_map) and settings.OLMOEARTH_API_TOKEN:
+        return settings.OLMOEARTH_API_TOKEN
+    raise IntegrationConfigurationError(
+        "No OlmoEarth API token is saved in this integration's Authenticate action."
+    )
 
 
-def client_for(integration, auth_config=None) -> client.OlmoEarthClient:
+def client_for(integration, auth_config=None, reads_global_map=False) -> client.OlmoEarthClient:
     return client.OlmoEarthClient(
-        base_url=integration.base_url, api_token=api_token(integration, auth_config)
+        base_url=integration.base_url,
+        api_token=api_token(integration, auth_config, reads_global_map),
     )
 
 
@@ -143,7 +152,7 @@ async def run_monitor(
     ):
         return {"status": "already_running"}
     try:
-        async with client_for(integration) as api:
+        async with client_for(integration, reads_global_map=config.reads_global_map) as api:
             return await work(monitor_for(integration_id, config, api))
     finally:
         await state_manager.delete_state(integration_id, STATE_ACTION, source_id="lock")
@@ -206,8 +215,9 @@ async def action_check_prediction_status(
     Reads only, so it takes no run lock and is safe while another action runs.
     """
     integration_id = str(integration.id)
-    async with client_for(integration) as api:
-        monitor = monitor_for(integration_id, get_monitor_config(integration), api)
+    config = get_monitor_config(integration)
+    async with client_for(integration, reads_global_map=config.reads_global_map) as api:
+        monitor = monitor_for(integration_id, config, api)
         return await monitor.status()
 
 

@@ -24,7 +24,7 @@ repository):
 
 | Setting | What it is |
 | --- | --- |
-| `OLMOEARTH_API_TOKEN` | The OlmoEarth API key every monitor uses. A monitor falls back to the token saved in its Authenticate action only when this is unset. |
+| `OLMOEARTH_API_TOKEN` | The OlmoEarth API key monthly monitors read the global map with. A monthly monitor falls back to the token saved in its Authenticate action only when this is unset. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. |
 | `OLMOEARTH_GLOBAL_RESULT_ID` | The current month's global result. Set it to the new result each month; collection moves on to it once it has finished reading the previous one. |
 
 The form asks only for the area, the change types, an optional cutoff date, thumbnails and
