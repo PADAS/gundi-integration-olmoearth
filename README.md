@@ -29,7 +29,9 @@ repository):
 
 The form asks only for the area, the change types, an optional cutoff date, thumbnails and
 the EarthRanger event type. Collect LCC Events reads the current result once, page by page;
-a later result that finds the same change updates its first event. Submit LCC Predictions
+each month's map looks back over the same years, so a later result finds most changes
+again. A change it finds as it was sends nothing; one that differs (its dates, polygon,
+score or other model properties) updates its first event. Submit LCC Predictions
 does nothing for a monthly monitor and logs nothing. Check Prediction Status names the
 current result and how far the monitor has read it.
 
@@ -62,7 +64,8 @@ event type in EarthRanger's form builder:
 | `oe_feedback_comment` | Free text |
 
 Each answer is sent once, and again only when it changes. An answer judges the detection
-the event shows, so when a later month updates the event with a newer detection, the
+the event shows. A later month that finds the change unchanged leaves the event, and its
+answer, as they are. When a later month updates the event with a detection that differs, the
 connector clears the three fields: the earlier answer has already gone to OlmoEarth, and an
 answer given after that is new feedback on the newer detection.
 The OlmoEarth token must not be read-only, since saving feedback is a write. Feedback is
@@ -260,7 +263,9 @@ An update refreshes the change window, form fields, prediction IDs, viewer link
 (`olmoearth_link`, the form's OlmoEarth Link field, and `prediction_viewer_url`) and
 `last_seen_at`. It sends the whole details dict, with `external_event_id` and
 `first_discovered_at` from the first detection, so it is correct whether the destination
-merges or replaces details. Gundi updates event details only, so the polygon, title and
+merges or replaces details. Only a detection that differs from the one the event shows
+updates it: OlmoEarth's provenance fields (`oe_*`, which name the result) are not compared,
+so a run that finds the same change again sends nothing. Gundi updates event details only, so the polygon, title and
 event date stay as first sent. Updates are silent: they do not reopen an event a ranger
 resolved. When one prediction splits a change into several polygons in one cell, the event
 shows the first polygon only. If Gundi rejects that polygon's new event, the change's other

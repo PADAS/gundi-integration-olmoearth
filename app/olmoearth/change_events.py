@@ -8,6 +8,8 @@ The payload is the contract with EarthRanger: every kind of monitor builds its
 events here, so they cannot drift apart.
 """
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from typing import Iterable, Optional
@@ -154,6 +156,19 @@ def land_change_link(page_url: str, detection: Detection, lon: float, lat: float
     return f"{page_url}{separator}{'&'.join(params)}#15/{lat:.6f}/{lon:.6f}"
 
 
+def change_fingerprint(detection: Detection) -> str:
+    """What the detection says about its change: its type, dates, polygon and the
+    model's properties, without OlmoEarth's provenance (``oe_`` fields), which name
+    the result it was read from and so differ every run."""
+    content = {
+        "change_type": detection.change_type,
+        "changed_on": detection.changed_on.isoformat(),
+        "geometry": detection.geometry,
+        "properties": detection.model_properties(),
+    }
+    return hashlib.sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def event_id(integration_id: str, result_id: str, detection_id: str) -> str:
     """The stable Gundi external ID for one detection in one result."""
     return str(uuid5(NAMESPACE_URL, f"{integration_id}:{result_id}:{detection_id}"))
@@ -244,7 +259,9 @@ def event_update(event: dict, alert: AlertRecord) -> dict:
     details.setdefault("prediction_viewer_url", None)
     # An answer judged the detection the event showed before; it was sent to
     # OlmoEarth for that one. Cleared, so it is neither kept beside the new
-    # detection (and sent again as feedback on it) nor left to look current.
+    # detection (and sent again as feedback on it) nor left to look current. Only a
+    # detection that differs updates the event (ledger.route), so an answer stays
+    # while the change it judged does.
     details.update(ANSWER_CLEARED)
     return {"event_details": details}
 
@@ -261,7 +278,14 @@ def plan_events(
         event = build_event(detection, context)
         details = event["event_details"]
         key = alert_key(details["site_id"], detection.change_type)
-        action = route(alerts, key, context.run_id, context.now, details["external_event_id"])
+        action = route(
+            alerts,
+            key,
+            context.run_id,
+            context.now,
+            details["external_event_id"],
+            change_fingerprint(detection),
+        )
         if action == CREATE:
             events.append(event)
         elif action == UPDATE:

@@ -153,7 +153,13 @@ def prediction(pid="p1", status="completed", result_id="r1", formats=None):
     )
 
 
-def feature(fid="f1", changed="2026-09-10", change_type="mining", geometry=None):
+# A later end date: the change seen again by a later prediction, having grown. A
+# detection the same as the event's sends no update.
+GREW = "2026-10-08"
+
+
+def feature(fid="f1", changed="2026-09-10", change_type="mining", geometry=None,
+            end="2026-09-24"):
     return client.Feature.parse_obj(
         {
             "id": fid,
@@ -162,7 +168,7 @@ def feature(fid="f1", changed="2026-09-10", change_type="mining", geometry=None)
             "properties": {
                 "post_change": change_type,
                 "ts_start": changed,
-                "ts_end": "2026-09-24",
+                "ts_end": end,
                 "oe_start_time": "2026-10-01T00:00:00Z",
                 "oe_prediction_result_id": "run-result-id",
                 "oe_prediction_result_file_id": "file-id",
@@ -180,10 +186,11 @@ def page(features, total=None):
     )
 
 
-def spread(*fids):
+def spread(*fids, **properties):
     """Features at distinct sites, so each is its own change and its own event."""
     return [
-        feature(fid, geometry=moved(AREA, 0.01 * index)) for index, fid in enumerate(fids)
+        feature(fid, geometry=moved(AREA, 0.01 * index), **properties)
+        for index, fid in enumerate(fids)
     ]
 
 
@@ -711,6 +718,7 @@ async def test_failed_update_is_retried_then_dropped(
     api.search_features.return_value = page([feature()])
     monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
     await monitor.collect()
+    api.search_features.return_value = page([feature(end=GREW)])
     monitor.state.jobs.append(
         pending_job(config, "p2", name="second", reference_time="2026-10-08T00:00:00Z")
     )
@@ -738,6 +746,7 @@ async def updating_monitor(config, api, store, update):
     api.search_features.return_value = page([feature()])
     monitor.sender.send.return_value = [{"object_id": "gundi-event-1"}]
     await monitor.collect()
+    api.search_features.return_value = page([feature(end=GREW)])
     monitor.state.jobs.append(
         pending_job(config, "p2", name="second", reference_time="2026-10-08T00:00:00Z")
     )
@@ -800,7 +809,7 @@ async def test_new_events_are_not_resent_when_an_update_fails(config, api, store
     monitor.sender.send.return_value = [{"object_id": "gundi-event-2"}]
     with pytest.raises(GundiDeliveryError):
         await run_second_prediction(
-            monitor, config, api, [feature(), feature("road", change_type="new_road")]
+            monitor, config, api, [feature(end=GREW), feature("road", change_type="new_road")]
         )
     monitor.sender.send.assert_awaited_once()
     result = await monitor.collect()
@@ -1508,7 +1517,11 @@ async def test_set_aside_new_event_leaves_a_known_change_and_its_update(config, 
         monitor,
         config,
         api,
-        [feature("far", geometry=FAR_AREA), feature("again"), feature("farther", geometry=far)],
+        [
+            feature("far", geometry=FAR_AREA),
+            feature("again", end=GREW),
+            feature("farther", geometry=far),
+        ],
     )
     assert (result["events_sent"], result["events_rejected"]) == (1, 1)
     monitor.sender.update.assert_awaited_once()
@@ -2602,7 +2615,7 @@ async def test_run_cut_off_during_updates_resumes_with_the_rest(config, api, sto
     api.search_features.return_value = page([])
     await monitor.collect()
     assert monitor.state.jobs[0].status == JobStatus.COMPLETE
-    api.search_features.return_value = page(spread("a", "b"))
+    api.search_features.return_value = page(spread("a", "b", end=GREW))
     monitor.state.jobs.append(
         pending_job(config, "p2", name="second", reference_time="2026-10-08T00:00:00Z")
     )

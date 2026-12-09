@@ -172,6 +172,8 @@ async def test_collect_reads_the_current_result_once(config, api, store):
 async def test_next_month_updates_the_first_event(config, api, store, monkeypatch):
     api.search_features.return_value = page([global_feature()])
     await make_monitor(config, api, store).collect()
+    # The next month's map finds the change again, grown into November.
+    api.search_features.return_value = page([global_feature(end="2026-11-30")])
     monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", NEXT_RESULT)
     later = make_monitor(config, api, store, NOW + dt.timedelta(days=30))
     result = await later.collect()
@@ -181,6 +183,21 @@ async def test_next_month_updates_the_first_event(config, api, store, monkeypatc
     assert changes["event_details"]["prediction_result_id"] == NEXT_RESULT
     assert f"prediction_result={NEXT_RESULT}" in changes["event_details"]["olmoearth_link"]
     assert [job.result_id for job in later.state.jobs] == [RESULT, NEXT_RESULT]
+
+
+@pytest.mark.asyncio
+async def test_next_month_leaves_an_unchanged_change_and_its_answer(config, api, store, monkeypatch):
+    # Each month's map looks back over the same years. A change it finds again as it
+    # was sends nothing, so the answer a user gave on its event stays.
+    api.search_features.return_value = page([global_feature()])
+    await make_monitor(config, api, store).collect()
+    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", NEXT_RESULT)
+    later = make_monitor(config, api, store, NOW + dt.timedelta(days=30))
+    later.sender.update = AsyncMock()
+    result = await later.collect()
+    assert result["events_sent"] == 0 and result["events_updated"] == 0
+    later.sender.update.assert_not_awaited()
+    assert later.state.jobs[-1].status.value == "complete"
 
 
 @pytest.mark.asyncio
