@@ -61,8 +61,10 @@ event type in EarthRanger's form builder:
 | `oe_feedback_issues` | Any of: No change occurred, Incorrect change type, Incorrect land cover, Incorrect dates |
 | `oe_feedback_comment` | Free text |
 
-Each answer is sent once, and again only when it changes: as an update of the same feedback
-while the event shows the same prediction, as new feedback once a later month updated it.
+Each answer is sent once, and again only when it changes. An answer judges the detection
+the event shows, so when a later month updates the event with a newer detection, the
+connector clears the three fields: the earlier answer has already gone to OlmoEarth, and an
+answer given after that is new feedback on the newer detection.
 The OlmoEarth token must not be read-only, since saving feedback is a write. Feedback is
 saved under the token's OlmoEarth user.
 

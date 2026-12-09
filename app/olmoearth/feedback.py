@@ -21,6 +21,8 @@ CORRECT_FIELD = "oe_feedback_correct"
 ISSUES_FIELD = "oe_feedback_issues"
 COMMENT_FIELD = "oe_feedback_comment"
 FEEDBACK_FIELDS = (CORRECT_FIELD, ISSUES_FIELD, COMMENT_FIELD)
+# The fields as an unanswered form has them; an update to a newer detection sets them so.
+ANSWER_CLEARED = {CORRECT_FIELD: "", ISSUES_FIELD: [], COMMENT_FIELD: ""}
 
 # As Studio saves them (services/studio/ui/src/landChange/feedback.ts).
 RATINGS = {"yes": 1, "partly": 0, "no": -1}
@@ -76,6 +78,8 @@ def feedback_from_event(event: dict) -> Optional[Feedback]:
         return None
     prediction_id = details.get("prediction_id")
     geometry = event.get("geometry") or {}
+    if event.get("id") is None:
+        return None
     geometry = geometry.get("geometry", geometry) if geometry.get("type") == "Feature" else geometry
     if not prediction_id or not geometry:
         return None

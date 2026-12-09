@@ -65,11 +65,12 @@ def api():
     return api
 
 
-def global_feature(fid="g1", change_type="mining", onset="2026-08-14", end="2026-10-31"):
+def global_feature(fid="g1", change_type="mining", onset="2026-08-14", end="2026-10-31",
+                   pre_change=("forest_loss",)):
     """A global map polygon: no ts_start/ts_end, only Studio's date properties."""
     properties = {
         "post_change": change_type,
-        "pre_change": ["forest_loss"],
+        "pre_change": list(pre_change),
         "oe_start_time": "2026-08-01T00:00:00Z",
         "oe_area_sq_km": 0.02,
         "change_score_max_num": 200,
@@ -324,3 +325,43 @@ async def test_feedback_sent_before_a_failure_is_kept(config, api, store):
             [er_event(), er_event(event_id="gundi-1")]
         )
     assert list(store.value["feedback"]) == ["gundi-0"]
+
+
+def test_monthly_monitors_read_the_global_map_with_weekly_offered(config, monkeypatch):
+    from app.actions import configurations
+
+    monkeypatch.setattr(configurations, "WEEKLY_MONITORS_ENABLED", True)
+    assert config.reads_global_map
+    assert isinstance(monitor_for("i", config, AsyncMock()), GlobalMonitor)
+
+
+@pytest.mark.asyncio
+async def test_lists_reach_the_event_as_text(config, api, store):
+    api.search_features.return_value = page([global_feature(pre_change=("forest_loss", "bare"))])
+    monitor = make_monitor(config, api, store)
+    await monitor.collect()
+    details = monitor.sender.send.call_args.args[0][0]["event_details"]
+    assert details["pre_change"] == "forest_loss, bare"
+
+
+@pytest.mark.asyncio
+async def test_status_says_when_reading_a_result_stopped(config, api, store):
+    monitor = make_monitor(config, api, store)
+    await monitor.load()
+    await monitor._start_next_job()
+    monitor.state.jobs[0].status = "needs_export"
+    monitor.state.jobs[0].error = "Result exceeds the feature search window."
+    await monitor.save()
+    status = await make_monitor(config, api, store).status()
+    assert "stopped (needs_export)" in status["next_step"]
+    assert "feature search window" in status["next_step"]
+
+
+@pytest.mark.asyncio
+async def test_unset_result_still_delivers_waiting_thumbnails(config, api, store, monkeypatch):
+    monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(return_value=2)
+    monkeypatch.setattr(settings, "OLMOEARTH_GLOBAL_RESULT_ID", None)
+    with pytest.raises(IntegrationConfigurationError, match="OLMOEARTH_GLOBAL_RESULT_ID"):
+        await monitor.collect()
+    monitor.deliver_thumbnails.assert_awaited_once()

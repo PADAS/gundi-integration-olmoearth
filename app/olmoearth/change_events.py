@@ -19,6 +19,7 @@ from .detection import (
     InvalidDetectionError,
     parse_change_date,
 )
+from .feedback import ANSWER_CLEARED
 from .geometry import polygon_shape
 from .ledger import CREATE, UPDATE, AlertRecord, EventUpdate, alert_key, route
 
@@ -225,6 +226,10 @@ def event_update(event: dict, alert: AlertRecord) -> dict:
     # The form's link field is a string, so it is cleared to its default, "".
     details.setdefault(VIEWER_LINK_FIELD, "")
     details.setdefault("prediction_viewer_url", None)
+    # An answer judged the detection the event showed before; it was sent to
+    # OlmoEarth for that one. Cleared, so it is neither kept beside the new
+    # detection (and sent again as feedback on it) nor left to look current.
+    details.update(ANSWER_CLEARED)
     return {"event_details": details}
 
 

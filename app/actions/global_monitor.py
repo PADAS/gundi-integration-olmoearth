@@ -50,7 +50,12 @@ def global_detection_from_feature(feature: Feature, job: Job) -> Optional[Detect
         raise InvalidDetectionError(
             f"Detection {feature.id} has no stable feature ID or polygon geometry."
         )
-    properties = {**raw, "ts_start": changed.isoformat()}
+    # pre_change lists everything a change lost; the event form's fields are text.
+    properties = {
+        name: ", ".join(map(str, value)) if isinstance(value, list) else value
+        for name, value in raw.items()
+    }
+    properties["ts_start"] = changed.isoformat()
     if raw.get(CHANGE_END_PROPERTY):
         properties["ts_end"] = parse_change_date(raw[CHANGE_END_PROPERTY]).isoformat()
     return Detection(
@@ -178,6 +183,11 @@ class GlobalMonitor(Monitor):
             next_step = "The next Collect LCC Events run starts reading the current result."
         elif job.status in ACTIVE_JOB_STATUSES:
             next_step = "Collect LCC Events is reading the current result."
+        elif job.status != JobStatus.COMPLETE:
+            next_step = (
+                f"Reading the current result stopped ({job.status.value}): {job.error} "
+                "It is not read again; the next month's result is read once it is published."
+            )
         else:
             next_step = "The current result is read. The next month's result is read once it is published."
         return {

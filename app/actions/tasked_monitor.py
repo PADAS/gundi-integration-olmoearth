@@ -180,9 +180,11 @@ async def reset_monitor(
     return {
         "status": "reset",
         "forgotten": forgotten,
-        "next_step": "The monitor starts again from its settings on the next Submit LCC "
-        "Predictions run. The schedule counts from the first prediction date on or "
-        "after today, and every prediction is a new one.",
+        "next_step": "The monitor starts again from its settings. A monthly monitor "
+        "reads the current global result on the next Collect LCC Events run. A weekly "
+        "monitor submits on the next Submit LCC Predictions run; its schedule counts "
+        "from the first prediction date on or after today, and every prediction is a "
+        "new one.",
     }
 
 
@@ -1131,7 +1133,13 @@ class Monitor:
         await self.load()
         pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
-        await self._start_next_job()
+        try:
+            await self._start_next_job()
+            unstarted = None
+        except IntegrationConfigurationError as exc:
+            # Raised once the run has done what it can: a job already started is
+            # still read, and thumbnails of events already sent still go out.
+            unstarted = exc
         pages = 0
         # submit() never starts a prediction while another is active, so there is
         # at most one job to collect.
@@ -1141,6 +1149,8 @@ class Monitor:
                 sent += await self._collect_page(job)
                 pages += 1
         thumbnails_tried = await self.deliver_thumbnails()
+        if unstarted:
+            raise unstarted
         # A job the opening flush finished is no longer active, but this run worked on it.
         worked_on = job or next((j for j in self.state.jobs if j.name == pending), None)
         return {

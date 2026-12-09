@@ -116,3 +116,9 @@ async def test_create_without_a_record_is_an_error():
     async with OlmoEarthClient("https://example.test", "token", transport=httpx.MockTransport(respond)) as api:
         with pytest.raises(IntegrationBadResponseError):
             await api.create_feedback({"rating": 1})
+
+
+def test_event_without_an_id_has_no_feedback():
+    unnamed = event(oe_feedback_correct="Yes")
+    del unnamed["id"]
+    assert feedback_from_event(unnamed) is None

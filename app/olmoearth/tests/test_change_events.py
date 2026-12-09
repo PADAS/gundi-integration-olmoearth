@@ -171,3 +171,12 @@ def test_land_change_link_shows_a_change_scored_below_the_default(score, confide
         assert confidence + "&at=" in link
     else:
         assert "confidence" not in link
+
+
+def test_update_clears_an_answer_given_on_the_earlier_detection():
+    alert = AlertRecord(
+        first_sent_at=NOW, last_run_id="run-1", gundi_event_id="g", external_event_id="x1"
+    )
+    details = event_update(build_event(detection(), context("run-2")), alert)["event_details"]
+    assert details["oe_feedback_correct"] == "" and details["oe_feedback_comment"] == ""
+    assert details["oe_feedback_issues"] == []

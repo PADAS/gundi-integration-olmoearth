@@ -201,10 +201,9 @@ class PullEventsConfig(PullActionConfiguration):
 
     @property
     def reads_global_map(self) -> bool:
-        """Monthly monitors read the global land change map. A weekly monitor submits
-        its own predictions, and so did a monthly one while weekly monitors were
-        offered; only those still read a project and model."""
-        return self.cadence == Cadence.MONTHLY and not WEEKLY_MONITORS_ENABLED
+        """Monthly monitors read the global land change map; weekly ones submit their
+        own predictions. WEEKLY_MONITORS_ENABLED changes only what the form offers."""
+        return self.cadence == Cadence.MONTHLY
 
     @classmethod
     def ui_schema(cls, *args, **kwargs):
@@ -253,7 +252,7 @@ class SubmitPredictionsConfig(PullActionConfiguration):
     run_on_schedule: bool = pydantic.Field(
         False,
         title="Enable scheduled prediction submission",
-        description="Uses the saved Collect LCC events configuration. Running manually also submits a due prediction.",
+        description="Weekly monitors only: monthly monitors read OlmoEarth's monthly global map and submit nothing. Uses the saved Collect LCC events configuration. Running manually also submits a due prediction.",
     )
 
 
