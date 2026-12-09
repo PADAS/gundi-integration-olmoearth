@@ -308,55 +308,6 @@ def test_without_a_deployment_token_the_saved_one_is_used(monkeypatch):
         api_token(object(), reads_global_map=True)
 
 
-def er_event(answer="No", prediction="prediction-of-1111", event_id="gundi-0"):
-    return {
-        "id": event_id,
-        "geometry": AREA,
-        "event_details": {
-            "prediction_id": prediction, "feature_id": "g1", "oe_feedback_correct": answer,
-        },
-    }
-
-
-@pytest.mark.asyncio
-async def test_feedback_is_sent_once_and_updated_when_it_changes(config, api, store):
-    api.create_feedback.side_effect = ["fb-1", "fb-2"]
-    monitor = make_monitor(config, api, store)
-    unanswered = {"id": "gundi-1", "geometry": AREA, "event_details": {"prediction_id": "p"}}
-    first = await monitor.send_feedback([er_event(), unanswered])
-    assert first == {"feedback_sent": 1, "feedback_updated": 0, "feedback_unchanged": 0}
-    assert api.create_feedback.call_args.args[0]["rating"] == -1
-    assert store.value["feedback"]["gundi-0"]["feedback_id"] == "fb-1"
-    # The same answer again sends nothing.
-    again = await make_monitor(config, api, store).send_feedback([er_event()])
-    assert again["feedback_unchanged"] == 1 and api.create_feedback.call_count == 1
-    # A changed answer updates the same feedback.
-    changed = await make_monitor(config, api, store).send_feedback([er_event("Yes")])
-    assert changed["feedback_updated"] == 1
-    feedback_id, body = api.update_feedback.call_args.args
-    assert feedback_id == "fb-1" and body["rating"] == 1
-    # Once a later month updated the event, its answer is new feedback.
-    later = await make_monitor(config, api, store).send_feedback(
-        [er_event("Yes", prediction="prediction-of-2222")]
-    )
-    assert later["feedback_sent"] == 1
-    assert store.value["feedback"]["gundi-0"] == {
-        "feedback_id": "fb-2",
-        "prediction_id": "prediction-of-2222",
-        "fingerprint": store.value["feedback"]["gundi-0"]["fingerprint"],
-    }
-
-
-@pytest.mark.asyncio
-async def test_feedback_sent_before_a_failure_is_kept(config, api, store):
-    api.create_feedback.side_effect = ["fb-1", RuntimeError("offline")]
-    with pytest.raises(RuntimeError):
-        await make_monitor(config, api, store).send_feedback(
-            [er_event(), er_event(event_id="gundi-1")]
-        )
-    assert list(store.value["feedback"]) == ["gundi-0"]
-
-
 def test_monthly_monitors_read_the_global_map_with_weekly_offered(config, monkeypatch):
     from app.actions import configurations
 

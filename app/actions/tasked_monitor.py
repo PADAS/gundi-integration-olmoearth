@@ -28,12 +28,10 @@ from app.olmoearth.detection import (
     InvalidDetectionError,
     parse_change_date,
 )
-from app.olmoearth.feedback import feedback_from_event
 from app.olmoearth.imagery import outline_change, select_thumbnail
 from app.olmoearth.ledger import (
     AlertRecord,
     EventUpdate,
-    FeedbackRecord,
     Outbox,
     ThumbnailDelivery,
 )
@@ -1103,40 +1101,6 @@ class Monitor:
                 self.state.thumbnails.append(item)
             await self.save()
         return len(batch)
-
-    async def send_feedback(self, events: list[dict]) -> dict:
-        """Send the answers EarthRanger users gave on events to OlmoEarth.
-
-        ``events`` are EarthRanger events as EarthRanger keeps them (see
-        feedback_from_event). Each answer is sent once, and again only when it
-        changes: as an update of the same feedback while the event still shows the
-        same prediction, as new feedback once a later prediction updated the event.
-        Each is saved as it is sent, so a run cut short does not send it twice.
-        """
-        await self.load()
-        counts = {"feedback_sent": 0, "feedback_updated": 0, "feedback_unchanged": 0}
-        for event in events:
-            feedback = feedback_from_event(event)
-            if feedback is None:
-                continue
-            record = self.state.feedback.get(feedback.event_id)
-            if record and record.prediction_id == feedback.prediction_id:
-                if record.fingerprint == feedback.fingerprint:
-                    counts["feedback_unchanged"] += 1
-                    continue
-                await self.api.update_feedback(record.feedback_id, feedback.body)
-                record.fingerprint = feedback.fingerprint
-                counts["feedback_updated"] += 1
-            else:
-                feedback_id = await self.api.create_feedback(feedback.body)
-                self.state.feedback[feedback.event_id] = FeedbackRecord(
-                    feedback_id=feedback_id,
-                    prediction_id=feedback.prediction_id,
-                    fingerprint=feedback.fingerprint,
-                )
-                counts["feedback_sent"] += 1
-            await self.save()
-        return counts
 
     async def collect(self) -> dict:
         self.rejected = self.updated = 0

@@ -49,12 +49,11 @@ A monthly monitor takes the change's dates from the polygon's `change_onset_time
 
 ## Feedback from EarthRanger
 
-EarthRanger users answer "Is this detection correct?" on an event, and the connector saves
-the answer to OlmoEarth through its prediction-feedback API, in the format Studio's Land
-Change page uses: a rating (Yes 1, Partly 0, No -1) and a comment whose first lines are the
-"what's wrong" options picked, followed by the user's comment (marked "From EarthRanger").
+EarthRanger users answer "Is this detection correct?" on an event. For now the answers stay
+in EarthRanger, and EarthRanger hands them over each month as an export of the answered
+events. The connector sends no feedback itself.
 
-The answer is read from three fields of the event's form, which have to be added to the
+The answer is kept in three fields of the event's form, which have to be added to the
 event type in EarthRanger's form builder:
 
 | Field | Values |
@@ -63,18 +62,23 @@ event type in EarthRanger's form builder:
 | `oe_feedback_issues` | Any of: No change occurred, Incorrect change type, Incorrect land cover, Incorrect dates |
 | `oe_feedback_comment` | Free text |
 
-Each answer is sent once, and again only when it changes. An answer judges the detection
-the event shows. A later month that finds the change unchanged leaves the event, and its
-answer, as they are. When a later month updates the event with a detection that differs, the
-connector clears the three fields: the earlier answer has already gone to OlmoEarth, and an
-answer given after that is new feedback on the newer detection.
-The OlmoEarth token must not be read-only, since saving feedback is a write. Feedback is
-saved under the token's OlmoEarth user.
+What the export needs, per answered event of the monitor's event type: the event's ID and
+last update time, its `event_details` (which hold `prediction_id`, `prediction_result_id`,
+`feature_id`, `external_event_id` and the three answers), and its polygon or location. JSON
+from EarthRanger's events API is easiest to read.
 
-**Not wired yet:** `Monitor.send_feedback` takes EarthRanger events, but nothing reads them
-from EarthRanger yet. Gundi sends events to EarthRanger and brings no edits back, so the
-connector needs its own way to read them (an action on the EarthRanger integration, an
-EarthRanger webhook, or an EarthRanger token of its own).
+The connector never sends the three fields, so an update to an event leaves the user's
+answer as it is. An event is updated only when a later month's detection of its change
+differs, so an answer is read beside the change it judged, or the same change grown. This
+relies on Gundi and EarthRanger merging an update into the event's details rather than
+replacing them; if they replace them, an update would drop the answer.
+
+`app/olmoearth/feedback.py` turns one exported event into OlmoEarth prediction feedback in
+the format Studio's Land Change page saves: a rating (Yes 1, Partly 0, No -1) and a comment
+whose first lines are the "what's wrong" options picked, followed by the user's comment
+(marked "From EarthRanger"). `OlmoEarthClient.create_feedback` saves it. A script to load a
+monthly export is still to be written; the token it uses must not be read-only, and the
+feedback is saved under that token's OlmoEarth user.
 
 ## Weekly monitors (paused)
 

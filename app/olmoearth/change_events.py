@@ -49,12 +49,11 @@ FORM_FIELDS = {
     "oe_prediction_result_file_id": "oe_prediction_result_file_id",
 }
 
-# The form's feedback fields, which EarthRanger users fill in (feedback.py reads them),
-# and how an unanswered form has them.
+# The form's feedback fields, which EarthRanger users fill in (feedback.py reads them).
+# The connector never sends them, so an update leaves a user's answer in place.
 FEEDBACK_CORRECT_FIELD = "oe_feedback_correct"
 FEEDBACK_ISSUES_FIELD = "oe_feedback_issues"
 FEEDBACK_COMMENT_FIELD = "oe_feedback_comment"
-ANSWER_CLEARED = {FEEDBACK_CORRECT_FIELD: "", FEEDBACK_ISSUES_FIELD: [], FEEDBACK_COMMENT_FIELD: ""}
 
 _GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
 
@@ -257,12 +256,10 @@ def event_update(event: dict, alert: AlertRecord) -> dict:
     # The form's link field is a string, so it is cleared to its default, "".
     details.setdefault(VIEWER_LINK_FIELD, "")
     details.setdefault("prediction_viewer_url", None)
-    # An answer judged the detection the event showed before; it was sent to
-    # OlmoEarth for that one. Cleared, so it is neither kept beside the new
-    # detection (and sent again as feedback on it) nor left to look current. Only a
-    # detection that differs updates the event (ledger.route), so an answer stays
-    # while the change it judged does.
-    details.update(ANSWER_CLEARED)
+    # A user's answer (the FEEDBACK_* fields) is left as it is: EarthRanger keeps the
+    # answers and hands them over monthly, and one cleared here would be lost. Only
+    # a detection that differs updates the event (ledger.route), so an answer is
+    # read beside the change it judged, or the same change grown.
     return {"event_details": details}
 
 

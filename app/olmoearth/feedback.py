@@ -7,6 +7,10 @@ way, so it reads the same in OlmoEarth wherever it came from.
 
 The answer is read from three fields of the event's form (change_events.FEEDBACK_*). Choice
 values are matched without regard to case, so a dropdown or a text field works.
+
+EarthRanger keeps the answers and hands them over monthly as an export of the
+events; feedback_from_event turns each exported event into the feedback to save
+(OlmoEarthClient.create_feedback).
 """
 
 import hashlib
