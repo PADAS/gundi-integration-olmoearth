@@ -75,7 +75,9 @@ def outline_change(png: bytes, bounds: list, geometry: dict) -> bytes:
     image covers ``bounds`` (west, south, east, north); over a thumbnail's 1 to 2 km
     a linear map from degrees to pixels is accurate to well under a pixel.
     """
-    image = Image.open(BytesIO(png)).convert("RGB")
+    image = Image.open(BytesIO(png))
+    if image.mode != "RGB":
+        image = image.convert("RGB")
     width, height = image.size
     west, south, east, north = bounds
 

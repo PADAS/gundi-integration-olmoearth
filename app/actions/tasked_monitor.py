@@ -188,17 +188,20 @@ async def reset_monitor(
     }
 
 
-def detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
+def detection_from_feature(
+    feature: Feature, job: Job, start_properties: tuple[str, ...] = (CHANGE_DATE_PROPERTY,)
+) -> Optional[Detection]:
     """The detection a feature holds if the job monitors it, else None.
 
-    Raises InvalidDetectionError if a monitored feature has no usable date, ID or
-    geometry.
+    The change date is the first of ``start_properties`` the feature has. Raises
+    InvalidDetectionError if a monitored feature has no usable date, ID or geometry.
     """
-    props = feature.properties.model_properties()
-    change_type = props.get("post_change")
+    properties = feature.properties.dict(exclude_none=True)
+    change_type = properties.get("post_change")
     if change_type not in job.selected_types:
         return None
-    changed = parse_change_date(props.get(CHANGE_DATE_PROPERTY))
+    start = next((properties[name] for name in start_properties if name in properties), None)
+    changed = parse_change_date(start)
     if job.changes_since and changed < job.changes_since:
         return None
     if feature.id is None or feature.geometry is None:
@@ -210,7 +213,7 @@ def detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
         geometry=feature.geometry.dict(exclude_none=True),
         change_type=change_type,
         changed_on=changed,
-        properties=feature.properties.dict(exclude_none=True),
+        properties=properties,
     )
 
 
@@ -266,9 +269,10 @@ class Monitor:
         # What OlmoEarth said about the active prediction when this run asked.
         self.olmoearth_status: Optional[str] = None
 
-    async def load(self):
+    async def _load_state(self, identity: dict) -> Optional[dict]:
+        """Read the saved state, or start a new one with this identity; return what
+        was saved."""
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
-        identity = monitor_identity(self.config, self.api.base_url)
         if raw:
             self.state = MonitorState.parse_obj(raw)
         else:
@@ -276,6 +280,11 @@ class Monitor:
                 identity=identity,
                 generation=await _generation(self.store, self.integration_id),
             )
+        return raw
+
+    async def load(self):
+        identity = monitor_identity(self.config, self.api.base_url)
+        raw = await self._load_state(identity)
         # Only the identity keys still pinned are compared; older state also pinned
         # the area and schedule, which can now change.
         changed = sorted(
@@ -1060,7 +1069,9 @@ class Monitor:
             return
         data = await self.api.render_thumbnail(item.selection["query"])
         try:
-            data = outline_change(
+            # Off the event loop: decoding and encoding the image is CPU work.
+            data = await asyncio.to_thread(
+                outline_change,
                 data, item.selection["query"]["bbox"], item.event["geometry"]["geometry"]
             )
         except Exception:
@@ -1133,9 +1144,9 @@ class Monitor:
         await self.load()
         pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
+        unstarted = None
         try:
             await self._start_next_job()
-            unstarted = None
         except IntegrationConfigurationError as exc:
             # Raised once the run has done what it can: a job already started is
             # still read, and thumbnails of events already sent still go out.

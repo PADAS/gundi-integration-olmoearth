@@ -19,7 +19,6 @@ from .detection import (
     InvalidDetectionError,
     parse_change_date,
 )
-from .feedback import ANSWER_CLEARED
 from .geometry import polygon_shape
 from .ledger import CREATE, UPDATE, AlertRecord, EventUpdate, alert_key, route
 
@@ -47,6 +46,13 @@ FORM_FIELDS = {
     "oe_prediction_result_id": "oe_prediction_result_id",
     "oe_prediction_result_file_id": "oe_prediction_result_file_id",
 }
+
+# The form's feedback fields, which EarthRanger users fill in (feedback.py reads them),
+# and how an unanswered form has them.
+FEEDBACK_CORRECT_FIELD = "oe_feedback_correct"
+FEEDBACK_ISSUES_FIELD = "oe_feedback_issues"
+FEEDBACK_COMMENT_FIELD = "oe_feedback_comment"
+ANSWER_CLEARED = {FEEDBACK_CORRECT_FIELD: "", FEEDBACK_ISSUES_FIELD: [], FEEDBACK_COMMENT_FIELD: ""}
 
 _GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
 
@@ -82,10 +88,16 @@ def form_fields(detection: Detection) -> dict:
     """The EarthRanger form's fields for one detection; absent properties are left out."""
     raw = detection.properties
     fields = {key: raw[name] for key, name in FORM_FIELDS.items() if name in raw}
-    fields[FORM_START_TIME] =_utc_midnight(detection.changed_on)
-    if CHANGE_END_PROPERTY in raw:
-        fields[FORM_END_TIME] = _utc_midnight(parse_change_date(raw[CHANGE_END_PROPERTY]))
+    fields[FORM_START_TIME] = _utc_midnight(detection.changed_on)
+    end = _change_end(detection)
+    if end:
+        fields[FORM_END_TIME] = _utc_midnight(end)
     return fields
+
+
+def _change_end(detection: Detection) -> Optional[date]:
+    raw = detection.properties
+    return parse_change_date(raw[CHANGE_END_PROPERTY]) if CHANGE_END_PROPERTY in raw else None
 
 
 def geohash(lat: float, lon: float, precision: int) -> str:
@@ -130,17 +142,16 @@ def land_change_link(page_url: str, detection: Detection, lon: float, lat: float
     for a change scored below the page's default.
     """
     first = detection.changed_on
-    raw = detection.properties
-    last = parse_change_date(raw[CHANGE_END_PROPERTY]) if CHANGE_END_PROPERTY in raw else first
-    query = f"&when={_month(first)}..{_month(max(first, last))}"
-    score = raw.get(CHANGE_SCORE_PROPERTY)
+    last = max(first, _change_end(detection) or first)
+    params = [f"when={_month(first)}..{_month(last)}"]
+    score = detection.properties.get(CHANGE_SCORE_PROPERTY)
     if isinstance(score, (int, float)) and not isinstance(score, bool):
         percent = int(100 * score / CHANGE_SCORE_MAX)
         if percent < LAND_CHANGE_DEFAULT_CONFIDENCE:
-            query += f"&confidence={max(percent, 0)}"
+            params.append(f"confidence={max(percent, 0)}")
+    params.append(f"at={lon:.6f},{lat:.6f}")
     separator = "&" if "?" in page_url else "?"
-    query = separator + query[1:]
-    return f"{page_url}{query}&at={lon:.6f},{lat:.6f}#15/{lat:.6f}/{lon:.6f}"
+    return f"{page_url}{separator}{'&'.join(params)}#15/{lat:.6f}/{lon:.6f}"
 
 
 def event_id(integration_id: str, result_id: str, detection_id: str) -> str:
@@ -161,7 +172,12 @@ def build_event(detection: Detection, context: EventContext) -> dict:
         ) from exc
     point = geom.representative_point()
     site = f"gh{SITE_PRECISION}:{geohash(point.y, point.x, SITE_PRECISION)}"
-    props = detection.model_properties()
+    # The form's fields are text, so a list (the global map's pre_change lists all a
+    # change lost) arrives as one.
+    props = {
+        name: ", ".join(map(str, value)) if isinstance(value, list) else value
+        for name, value in detection.model_properties().items()
+    }
     props.update(
         {
             "prediction_id": context.run_id,

@@ -1,8 +1,8 @@
 """A detected change, independent of the result format it was read from.
 
-A tasked monitor builds detections from features-search polygons. A global
-monitor will build them from the change map's pixels. Either way, the event
-code reads only a ``Detection``.
+Both kinds of monitor build detections from features-search polygons: a tasked
+monitor from its own prediction's result, a monthly one from the global land
+change map's. Either way, the event code reads only a ``Detection``.
 """
 
 from dataclasses import dataclass

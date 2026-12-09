@@ -14,10 +14,15 @@ from typing import Optional
 from app import settings
 from app.olmoearth.change_events import EventContext
 from app.olmoearth.client import Feature
-from app.olmoearth.detection import Detection, InvalidDetectionError, parse_change_date
+from app.olmoearth.detection import (
+    CHANGE_DATE_PROPERTY,
+    CHANGE_END_PROPERTY,
+    Detection,
+    parse_change_date,
+)
 from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
 
-from .tasked_monitor import Monitor, _generation
+from .tasked_monitor import Monitor, detection_from_feature
 from .tasked_state import ACTIVE_JOB_STATUSES, STATE_ACTION, Job, JobStatus, MonitorState
 
 # Marks a monitor's saved state as a monthly one, so state a tasked monitor saved is
@@ -28,8 +33,8 @@ GLOBAL_MODEL = "olmoearth-global-land-change"
 # Where the global map's polygons keep the change's dates, as Studio's Land Change
 # page reads them: the start is the change's onset, or failing that the start of its
 # window; the end is the end of its window.
-CHANGE_START_PROPERTIES = ("change_onset_time", "oe_start_time")
-CHANGE_END_PROPERTY = "oe_end_time"
+GLOBAL_START_PROPERTIES = ("change_onset_time", "oe_start_time")
+GLOBAL_END_PROPERTY = "oe_end_time"
 
 
 def global_detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
@@ -38,33 +43,15 @@ def global_detection_from_feature(feature: Feature, job: Job) -> Optional[Detect
     The change window goes into ``ts_start``/``ts_end``, where a tasked result keeps
     it, so events and thumbnails read the same properties from either kind.
     """
-    raw = feature.properties.dict(exclude_none=True)
-    change_type = raw.get("post_change")
-    if change_type not in job.selected_types:
+    detection = detection_from_feature(feature, job, GLOBAL_START_PROPERTIES)
+    if detection is None:
         return None
-    start = next((raw[name] for name in CHANGE_START_PROPERTIES if raw.get(name)), None)
-    changed = parse_change_date(start)
-    if job.changes_since and changed < job.changes_since:
-        return None
-    if feature.id is None or feature.geometry is None:
-        raise InvalidDetectionError(
-            f"Detection {feature.id} has no stable feature ID or polygon geometry."
-        )
-    # pre_change lists everything a change lost; the event form's fields are text.
-    properties = {
-        name: ", ".join(map(str, value)) if isinstance(value, list) else value
-        for name, value in raw.items()
-    }
-    properties["ts_start"] = changed.isoformat()
-    if raw.get(CHANGE_END_PROPERTY):
-        properties["ts_end"] = parse_change_date(raw[CHANGE_END_PROPERTY]).isoformat()
-    return Detection(
-        id=feature.id,
-        geometry=feature.geometry.dict(exclude_none=True),
-        change_type=change_type,
-        changed_on=changed,
-        properties=properties,
-    )
+    properties = detection.properties
+    properties[CHANGE_DATE_PROPERTY] = detection.changed_on.isoformat()
+    if properties.get(GLOBAL_END_PROPERTY):
+        end = parse_change_date(properties[GLOBAL_END_PROPERTY])
+        properties[CHANGE_END_PROPERTY] = end.isoformat()
+    return detection
 
 
 def current_result_id() -> str:
@@ -79,15 +66,8 @@ def current_result_id() -> str:
 
 class GlobalMonitor(Monitor):
     async def load(self):
-        raw = await self.store.get_state(self.integration_id, STATE_ACTION)
         identity = {"base_url": self.api.base_url, "source": GLOBAL_SOURCE}
-        if raw:
-            self.state = MonitorState.parse_obj(raw)
-        else:
-            self.state = MonitorState(
-                identity=identity,
-                generation=await _generation(self.store, self.integration_id),
-            )
+        await self._load_state(identity)
         if self.state.identity != identity:
             raise IntegrationConfigurationError(
                 "This monitor's saved progress is from a monitor that submitted its own "
@@ -100,7 +80,7 @@ class GlobalMonitor(Monitor):
         # any submit run with nothing to do (handlers.submit_was_idle).
         return {"status": "not_used_for_monthly"}
 
-    def _project_url(self, project_id=None) -> str:
+    def _project_url(self, _project_id=None) -> str:
         """The global map on Studio's Land Change page."""
         return self._land_change_url(settings.OLMOEARTH_GLOBAL_RESULT_ID)
 
@@ -128,9 +108,10 @@ class GlobalMonitor(Monitor):
         changes a later one finds again update their first events.
         """
         result_id = current_result_id()
-        if any(job.status in ACTIVE_JOB_STATUSES for job in self.state.jobs):
-            return
-        if any(job.result_id == result_id for job in self.state.jobs):
+        if any(
+            job.status in ACTIVE_JOB_STATUSES or job.result_id == result_id
+            for job in self.state.jobs
+        ):
             return
         try:
             result = await self.api.get_prediction_result(result_id)

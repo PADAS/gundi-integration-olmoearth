@@ -79,6 +79,8 @@ WEEKLY_ONLY_FIELDS = (
     "extra_prediction_on",
     "imagery_lag_days",
 )
+# What a weekly monitor cannot run without, now that the form may leave it out.
+WEEKLY_REQUIRED_FIELDS = ("project_id", "model_id", "schedule_start")
 
 
 class PullEventsConfig(PullActionConfiguration):
@@ -191,10 +193,7 @@ class PullEventsConfig(PullActionConfiguration):
     @pydantic.root_validator
     def weekly_needs_its_settings(cls, values):
         if values.get("cadence") == Cadence.WEEKLY:
-            missing = [
-                name for name in ("project_id", "model_id", "schedule_start")
-                if values.get(name) is None
-            ]
+            missing = [name for name in WEEKLY_REQUIRED_FIELDS if values.get(name) is None]
             if missing:
                 raise ValueError(f"A weekly monitor needs {', '.join(missing)}")
         return values

@@ -5,7 +5,7 @@ through the prediction-feedback API: a rating, and a comment whose first lines a
 the "what's wrong" options picked. Feedback given in EarthRanger is saved the same
 way, so it reads the same in OlmoEarth wherever it came from.
 
-The answer is read from three fields of the event's form (FEEDBACK_FIELDS). Choice
+The answer is read from three fields of the event's form (change_events.FEEDBACK_*). Choice
 values are matched without regard to case, so a dropdown or a text field works.
 """
 
@@ -16,13 +16,11 @@ from typing import Optional
 
 from shapely.geometry import shape
 
-# The event form's fields, by what they hold.
-CORRECT_FIELD = "oe_feedback_correct"
-ISSUES_FIELD = "oe_feedback_issues"
-COMMENT_FIELD = "oe_feedback_comment"
-FEEDBACK_FIELDS = (CORRECT_FIELD, ISSUES_FIELD, COMMENT_FIELD)
-# The fields as an unanswered form has them; an update to a newer detection sets them so.
-ANSWER_CLEARED = {CORRECT_FIELD: "", ISSUES_FIELD: [], COMMENT_FIELD: ""}
+from .change_events import (
+    FEEDBACK_COMMENT_FIELD as COMMENT_FIELD,
+    FEEDBACK_CORRECT_FIELD as CORRECT_FIELD,
+    FEEDBACK_ISSUES_FIELD as ISSUES_FIELD,
+)
 
 # As Studio saves them (services/studio/ui/src/landChange/feedback.ts).
 RATINGS = {"yes": 1, "partly": 0, "no": -1}
@@ -43,9 +41,12 @@ class Feedback:
 
     # The EarthRanger event the answer was given on.
     event_id: str
-    # The detection it judges: the one the event last showed.
-    prediction_id: str
     body: dict
+
+    @property
+    def prediction_id(self) -> str:
+        """The prediction of the detection it judges: the one the event last showed."""
+        return self.body["prediction_id"]
 
     @property
     def fingerprint(self) -> str:
@@ -77,11 +78,12 @@ def feedback_from_event(event: dict) -> Optional[Feedback]:
     if rating is None:
         return None
     prediction_id = details.get("prediction_id")
-    geometry = event.get("geometry") or {}
-    if event.get("id") is None:
+    if event.get("id") is None or not prediction_id:
         return None
-    geometry = geometry.get("geometry", geometry) if geometry.get("type") == "Feature" else geometry
-    if not prediction_id or not geometry:
+    geometry = event.get("geometry") or {}
+    if geometry.get("type") == "Feature":
+        geometry = geometry.get("geometry") or {}
+    if not geometry:
         return None
     point = shape(geometry).representative_point()
     # A Yes keeps only the comment, as in Studio.
@@ -91,7 +93,6 @@ def feedback_from_event(event: dict) -> Optional[Feedback]:
         lines.append(COMMENT_PREFIX + comment)
     return Feedback(
         event_id=str(event["id"]),
-        prediction_id=str(prediction_id),
         body={
             "prediction_id": str(prediction_id),
             "prediction_results_feature_id": details.get("feature_id"),

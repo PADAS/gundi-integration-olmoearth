@@ -159,16 +159,13 @@ class PredictionResult(pydantic.BaseModel):
 
 
 class ResultTimes(pydantic.BaseModel):
-    start_datetime: Optional[str] = None
     end_datetime: Optional[str] = None
 
 
-class GlobalResult(pydantic.BaseModel):
+class GlobalResult(PredictionResult):
     """A Prediction Result read on its own, as the global land change map is."""
 
-    id: str
     prediction_id: Optional[str] = None
-    file_formats: List[str] = pydantic.Field(default_factory=list)
     result_metadata: Optional[ResultTimes] = None
 
     class Config:
@@ -445,7 +442,7 @@ class OlmoEarthClient:
         """Save feedback on a prediction; return its ID. Never retried: a lost answer
         would save it twice."""
         payload = await self._request("POST", self.FEEDBACK_PATH, body, attempts=1)
-        return str(_single_record(payload, "OlmoEarth did not return the saved feedback.")["id"])
+        return self._one(NamedRecordResponse, payload, self.FEEDBACK_PATH).id
 
     async def update_feedback(self, feedback_id: str, body: dict) -> None:
         """Replace saved feedback. Its prediction cannot change, so it is not sent."""
