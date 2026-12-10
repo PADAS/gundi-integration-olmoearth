@@ -179,7 +179,7 @@ async def reset_monitor(
         "status": "reset",
         "forgotten": forgotten,
         "next_step": "The monitor starts again from its settings. A monthly monitor "
-        "reads the current global result on the next Collect LCC Events run. A weekly "
+        "reads the newest land change run on the next Collect LCC Events run. A weekly "
         "monitor submits on the next Submit LCC Predictions run; its schedule counts "
         "from the first prediction date on or after today, and every prediction is a "
         "new one.",
@@ -814,7 +814,10 @@ class Monitor:
             box.updates.remove(update)
             await self.save()
         job.offset = box.next_offset
-        job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
+        # A job stopped while its page waited (one a monthly monitor took over from
+        # its tasked days) stays stopped.
+        if job.status in ACTIVE_JOB_STATUSES:
+            job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
         self.state.outbox = None
         await self.save()
         return created
@@ -835,9 +838,16 @@ class Monitor:
                     f"Could not update event {update.event_id} ({exc}); the next "
                     "collection tries again."
                 ) from exc
+            # The alert recorded the new detection when the update was planned. Forget
+            # it, so the next detection of the change updates the event again instead
+            # of matching what the event never received.
+            for alert in self.state.alerts.values():
+                if alert.gundi_event_id == update.event_id:
+                    alert.change_fingerprint = None
             await self._warn(
                 f"Could not update event {update.event_id} after {update.attempts} "
-                f"attempts ({exc}); it keeps its earlier details."
+                f"attempts ({exc}); it keeps its earlier details until the change is "
+                "found again."
             )
             return
         self.updated += 1

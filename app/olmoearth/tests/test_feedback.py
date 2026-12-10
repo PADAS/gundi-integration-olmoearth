@@ -122,3 +122,33 @@ def test_event_without_an_id_has_no_feedback():
     unnamed = event(oe_feedback_correct="Yes")
     del unnamed["id"]
     assert feedback_from_event(unnamed) is None
+
+
+def test_event_as_a_feature_collection_or_a_location():
+    answered = event(oe_feedback_correct="Yes")
+    collection = {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "geometry": SQUARE, "properties": {}}],
+    }
+    assert feedback_from_event({**answered, "geometry": collection}).body["geom"] == (
+        "POINT (10.001000 10.001000)"
+    )
+    located = {**answered, "geometry": None, "location": {"latitude": 1.5, "longitude": 2.5}}
+    assert feedback_from_event(located).body["geom"] == "POINT (2.500000 1.500000)"
+    gundi = {**answered, "geometry": None, "location": {"lat": 1.5, "lon": 2.5}}
+    assert feedback_from_event(gundi).body["geom"] == "POINT (2.500000 1.500000)"
+
+
+def test_an_unreadable_geometry_falls_back_or_has_no_feedback():
+    answered = event(oe_feedback_correct="Yes")
+    broken = {"type": "Polygon", "coordinates": "nonsense"}
+    assert feedback_from_event({**answered, "geometry": broken}) is None
+    located = {**answered, "geometry": broken, "location": {"latitude": 1, "longitude": 2}}
+    assert feedback_from_event(located).body["geom"] == "POINT (2.000000 1.000000)"
+    assert feedback_from_event({**answered, "geometry": {"type": "FeatureCollection"}}) is None
+
+
+def test_v1_multiselect_values_are_read():
+    picked = [{"name": "Wrong dates", "value": "incorrect dates"}, {"name": "x", "value": None}]
+    feedback = feedback_from_event(event(oe_feedback_correct="No", oe_feedback_issues=picked))
+    assert feedback.body["comment"] == "Wrong dates"

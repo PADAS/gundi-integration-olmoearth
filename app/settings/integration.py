@@ -9,6 +9,13 @@ from .base import env
 # saved in its Authenticate action.
 OLMOEARTH_API_TOKEN = env.str("OLMOEARTH_API_TOKEN", None)
 
+# The OlmoEarth origins OLMOEARTH_API_TOKEN may be sent to. An integration's owner
+# sets its base URL, so the deployment's token goes only to an integration whose base
+# URL is one of these; any other needs a token of its own. Comma-separated.
+OLMOEARTH_API_TOKEN_ORIGINS = env.list(
+    "OLMOEARTH_API_TOKEN_ORIGINS", ["https://olmoearth.allenai.org"]
+)
+
 # Where OlmoEarth publishes the global land change map, one dated folder per monthly
 # run (app/olmoearth/land_change.py). Public: no account or token is needed.
 OLMOEARTH_LAND_CHANGE_URL = env.str(

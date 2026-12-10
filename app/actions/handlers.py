@@ -5,7 +5,8 @@ Only tasked monitors exist so far; this module will pick a monitor by the form's
 """
 
 from datetime import datetime, timezone
-from typing import Awaitable, Callable
+from typing import Awaitable, Callable, Optional
+from urllib.parse import urlsplit
 
 from app import settings
 from app.actions.core import ReferenceDataResponse, ReferenceOption, action_title
@@ -56,27 +57,51 @@ def get_monitor_config(integration) -> PullEventsConfig:
     return PullEventsConfig.parse_obj(saved.data)
 
 
+def _origin(url: Optional[str]) -> Optional[str]:
+    """A URL's scheme, host and port, lowercased; None for one without a host."""
+    parts = urlsplit((url or "").strip())
+    if not parts.scheme or not parts.hostname:
+        return None
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme.lower()}://{parts.hostname.lower()}{port}"
+
+
+def deployment_token(base_url: Optional[str]) -> Optional[str]:
+    """The deployment's token, if it may be sent to ``base_url``: only to an origin
+    in OLMOEARTH_API_TOKEN_ORIGINS, since the integration's owner sets its base URL."""
+    token = settings.OLMOEARTH_API_TOKEN
+    trusted = {_origin(url) for url in settings.OLMOEARTH_API_TOKEN_ORIGINS} - {None}
+    origin = _origin(base_url)
+    return token if token and origin is not None and origin in trusted else None
+
+
 def api_token(integration, auth_config=None, reads_global_map=False) -> str:
     """The OlmoEarth token for one action.
 
     A monthly monitor reads the public land change map and needs a token only for
     satellite thumbnails, so it uses the deployment's token (OLMOEARTH_API_TOKEN)
-    when one is set. Every other action works in the
-    integration's own OlmoEarth projects and uses only the token saved in its
-    Authenticate action: the deployment's token is shared by every organization, so
-    it must never list or submit to one organization's projects for another.
+    when one is set and the integration's base URL is a trusted OlmoEarth origin
+    (deployment_token). Every other action works in the integration's own OlmoEarth
+    projects and uses only the token saved in its Authenticate action: the
+    deployment's token is shared by every organization, so it must never list or
+    submit to one organization's projects for another.
 
     An Authenticate run checks the token it was given; given none, it checks the
     deployment's, which is what its monthly monitor will use.
     """
-    if reads_global_map and settings.OLMOEARTH_API_TOKEN:
-        return settings.OLMOEARTH_API_TOKEN
     testing = auth_config is not None
+    shared = (
+        deployment_token(getattr(integration, "base_url", None))
+        if testing or reads_global_map
+        else None
+    )
+    if reads_global_map and shared:
+        return shared
     saved = (auth_config or get_auth_config(integration)).api_token
     if saved is not None:
         return saved.get_secret_value()
-    if (testing or reads_global_map) and settings.OLMOEARTH_API_TOKEN:
-        return settings.OLMOEARTH_API_TOKEN
+    if shared:
+        return shared
     raise IntegrationConfigurationError(
         "No OlmoEarth API token is saved in this integration's Authenticate action."
     )

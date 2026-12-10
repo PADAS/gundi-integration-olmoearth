@@ -26,6 +26,15 @@ from .tasked_state import ACTIVE_JOB_STATUSES, STATE_ACTION, Job, JobStatus, Mon
 GLOBAL_SOURCE = "global_land_change"
 # The events' model_id: the global map's model is not named on its runs.
 GLOBAL_MODEL = "olmoearth-global-land-change"
+# Names a monthly monitor's own jobs, one per land change run. Jobs of a tasked
+# monitor it took over (_take_over_tasked_state) keep their prediction names.
+RUN_JOB_PREFIX = "land-change:"
+MOVED_ERROR = "Stopped when this monitor moved to OlmoEarth's global land change map."
+
+
+def run_jobs(state: MonitorState) -> list[Job]:
+    """The jobs that read land change runs, oldest first."""
+    return [job for job in state.jobs if job.name.startswith(RUN_JOB_PREFIX)]
 
 
 async def current_run() -> land_change.LandChangeRun:
@@ -44,12 +53,41 @@ class GlobalMonitor(Monitor):
     async def load(self):
         identity = {"base_url": self.api.base_url, "source": GLOBAL_SOURCE}
         await self._load_state(identity)
-        if self.state.identity != identity:
-            raise IntegrationConfigurationError(
-                "This monitor's saved progress is from a monitor that submitted its own "
-                "predictions, or from another OlmoEarth environment. Run Reset Monitor "
-                "to start it again as a monthly monitor."
-            )
+        saved = self.state.identity
+        if saved == identity:
+            return
+        if saved.get("source") is None and saved.get("base_url") == identity["base_url"]:
+            await self._take_over_tasked_state(identity)
+            return
+        raise IntegrationConfigurationError(
+            "This monitor's saved progress is from another OlmoEarth environment. Run "
+            "Reset Monitor to start it again as a monthly monitor."
+        )
+
+    async def _take_over_tasked_state(self, identity: dict) -> None:
+        """Carry on from a monthly monitor saved when it submitted its own predictions.
+
+        Its alerted changes stay, so a change it already sent updates that event
+        instead of creating a second one; so do a page waiting to be delivered and
+        queued thumbnails. A prediction it was waiting for or reading is stopped:
+        nothing collects it any more.
+        """
+        stopped = [job for job in self.state.jobs if job.status in ACTIVE_JOB_STATUSES]
+        for job in stopped:
+            job.status, job.error = JobStatus.FAILED, MOVED_ERROR
+        self.state.identity = identity
+        await self.save()
+        message = (
+            "This monthly monitor now reads OlmoEarth's global land change map instead of "
+            "submitting predictions. Its events, deliveries waiting to be sent and "
+            "thumbnails are kept, and changes it already sent are updated rather than "
+            "sent again."
+        )
+        if stopped:
+            message += " No longer collected: prediction(s) " + ", ".join(
+                job.prediction_id for job in stopped
+            ) + "."
+        await self._warn(message)
 
     async def submit(self) -> dict:
         # Nothing to submit: OlmoEarth publishes the global map itself. Quiet, like
@@ -58,7 +96,7 @@ class GlobalMonitor(Monitor):
 
     def _project_url(self, _project_id=None) -> str:
         """The run the monitor read last, on Studio's Land Change page."""
-        jobs = self.state.jobs if hasattr(self, "state") else []
+        jobs = run_jobs(self.state) if hasattr(self, "state") else []
         return self._land_change_url(jobs[-1].result_id if jobs else None)
 
     def _land_change_url(self, run_id: Optional[str]) -> str:
@@ -83,11 +121,11 @@ class GlobalMonitor(Monitor):
         if any(job.status in ACTIVE_JOB_STATUSES for job in self.state.jobs):
             return
         run = await current_run()
-        if any(job.result_id == run.id for job in self.state.jobs):
+        if any(job.result_id == run.id for job in run_jobs(self.state)):
             return
         self.state.jobs.append(
             Job(
-                name=f"land-change:{run.id}",
+                name=f"{RUN_JOB_PREFIX}{run.id}",
                 submitted_at=self.now,
                 prediction_id=run.id,
                 reference_time=run.run_date.isoformat(),
@@ -129,15 +167,24 @@ class GlobalMonitor(Monitor):
         """Which run the monitor is on, without changing anything."""
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
         state = MonitorState.parse_obj(raw) if raw else None
+        # A tasked monitor's jobs, until a collect run takes its state over, are not
+        # runs this monitor read.
+        jobs = run_jobs(state) if state else []
         run, next_step = None, None
         try:
             run = await current_run()
         except IntegrationConfigurationError as exc:
             next_step = exc.message
-        job = run and state and next(
-            (j for j in reversed(state.jobs) if j.result_id == run.id), None
-        )
-        if run is None:
+        job = run and next((j for j in reversed(jobs) if j.result_id == run.id), None)
+        reading = next((j for j in jobs if j.status in ACTIVE_JOB_STATUSES), None)
+        if reading and reading is not job:
+            # A newer run waits until the one being read is finished.
+            job = reading
+            next_step = (
+                f"Collect LCC Events is still reading run {reading.result_id}; "
+                + (f"run {run.id} is read after it." if run else "it carries on.")
+            )
+        elif run is None:
             pass
         elif job is None:
             next_step = "The next Collect LCC Events run starts reading the newest run."
@@ -156,7 +203,8 @@ class GlobalMonitor(Monitor):
             "monitor_status": job.status.value if job else None,
             "offset": job.offset if job else 0,
             "error": job.error if job else None,
-            "runs_read": len(state.jobs) if state else 0,
+            "reading_run": job.result_id if job else None,
+            "runs_read": len(jobs),
             "next_step": next_step,
             "olmoearth_land_change_url": self._land_change_url(run and run.id),
         }

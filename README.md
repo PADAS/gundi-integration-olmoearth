@@ -37,8 +37,15 @@ repository):
 | Setting | What it is |
 | --- | --- |
 | `OLMOEARTH_API_TOKEN` | The connector's own OlmoEarth API key. Monthly monitors use it only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when it is unset. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. |
+| `OLMOEARTH_API_TOKEN_ORIGINS` | The OlmoEarth origins `OLMOEARTH_API_TOKEN` may be sent to, comma-separated. Defaults to `https://olmoearth.allenai.org`. An integration's owner sets its base URL, so an integration pointed anywhere else needs a token of its own. |
 | `OLMOEARTH_LAND_CHANGE_URL` | Where the runs are published. Defaults to the CDN above. |
 | `OLMOEARTH_LAND_CHANGE_RUN` | Optional. A run (`YYYYMMDD`) to read instead of the newest, to hold monitors on one run or roll back. Unset, monitors follow the newest run. |
+
+A monthly monitor saved when monthly monitors submitted their own predictions carries on
+without a reset. On its first Collect LCC Events run it keeps its alerted changes, any page
+waiting to be delivered and queued thumbnails, so a change it already sent updates that
+event rather than creating a second one. A prediction it was still waiting for or reading
+is stopped and named in the activity log.
 
 Listing the folder works because the CDN can read the whole bucket. If that ever stops,
 monitors report that no run is published, and `OLMOEARTH_LAND_CHANGE_RUN` keeps them going.

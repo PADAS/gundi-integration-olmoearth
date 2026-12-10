@@ -28,7 +28,8 @@ class AlertRecord(BaseModel):
     # The first event's ID for its detection; every update sends it back unchanged.
     external_event_id: Optional[str] = None
     # The detection the event shows (change_events.change_fingerprint). Unset on
-    # records saved before it was kept; the next detection then updates the event.
+    # records saved before it was kept, and when an update was dropped undelivered;
+    # the next detection then updates the event.
     change_fingerprint: Optional[str] = None
 
 

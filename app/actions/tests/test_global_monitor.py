@@ -1,6 +1,7 @@
 """Monthly monitors read the global land change map from its CDN instead of submitting predictions."""
 
 import datetime as dt
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,7 +17,7 @@ from app.actions.handlers import api_token, collect_was_idle, monitor_for, submi
 from app.actions.tasked_monitor import Monitor
 from app.olmoearth import client, land_change
 from app.olmoearth.detection import Detection
-from app.services.errors import IntegrationConfigurationError
+from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
 
 from .test_olmoearth import AREA, MemoryState
 
@@ -259,11 +260,94 @@ async def test_a_pinned_run_is_read(config, api, store, cdn, monkeypatch):
     assert [job.result_id for job in monitor.state.jobs] == [RUN]
 
 
+def tasked_state(**extra):
+    """What a monthly monitor saved when it submitted its own predictions."""
+    from app.actions.tasked_state import Job, MonitorState
+    from app.olmoearth.ledger import AlertRecord
+
+    state = MonitorState(
+        identity={"base_url": "https://example.test", "project_id": RESULT},
+        generation=2,
+        jobs=[
+            Job(name="old", submitted_at=NOW, prediction_id="p-old", reference_time="x",
+                selected_types=["mining"], result_id="r-old", status="complete"),
+            Job(name="live", submitted_at=NOW, prediction_id="p-live", reference_time="x",
+                selected_types=["mining"], result_id="r-live", status="collecting"),
+        ],
+        **extra,
+    )
+    return json.loads(state.json())
+
+
 @pytest.mark.asyncio
-async def test_state_of_a_tasked_monitor_needs_a_reset(config, api, store):
-    store.value = {"identity": {"base_url": "https://example.test", "project_id": RESULT}}
+async def test_a_tasked_monthly_monitor_is_taken_over(config, api, store, cdn):
+    from app.olmoearth.change_events import build_event, event_alert_key
+
+    # The change a tasked prediction already sent, which the global map finds again.
+    found = detection()
+    key = event_alert_key(build_event(found, make_monitor(config, api, store)._event_context(
+        SimpleNamespace(prediction_id="p-old", result_id="r-old", model_id="m",
+                        reference_time="x", viewer_config_id=None)
+    )))
+    store.value = tasked_state(alerts={key: {
+        "first_sent_at": NOW.isoformat(), "last_run_id": "p-old",
+        "gundi_event_id": "er-1", "external_event_id": "x-1",
+    }})
+    cdn.detections[RUN] = [found]
+    monitor = make_monitor(config, api, store)
+    result = await monitor.collect()
+    # Updated, not sent again.
+    assert result["events_sent"] == 0 and result["events_updated"] == 1
+    assert monitor.sender.update.call_args.args[0] == "er-1"
+    jobs = {job.name: job for job in monitor.state.jobs}
+    assert jobs["live"].status == "failed" and "global land change map" in jobs["live"].error
+    assert jobs[f"land-change:{RUN}"].status == "complete"
+    assert monitor.state.identity["source"] == "global_land_change"
+    assert monitor.state.generation == 2
+    logged = monitor_module.log_action_activity.call_args_list[0].args[2]
+    assert "now reads OlmoEarth's global land change map" in logged and "p-live" in logged
+
+
+@pytest.mark.asyncio
+async def test_a_taken_over_page_is_still_delivered(config, api, store, cdn):
+    # A page the tasked monitor had not delivered yet goes out; its job stays stopped.
+    store.value = tasked_state(outbox={
+        "job_name": "live", "events": [{"title": "waiting", "event_details": {}}],
+        "next_offset": 100, "complete": False,
+    })
+    monitor = make_monitor(config, api, store)
+    result = await monitor.collect()
+    assert monitor.sender.send.call_args_list[0].args[0] == [{"title": "waiting", "event_details": {}}]
+    assert result["events_sent"] == 1
+    live = next(job for job in monitor.state.jobs if job.name == "live")
+    assert live.status == "failed" and live.offset == 100
+
+
+@pytest.mark.asyncio
+async def test_state_from_another_environment_needs_a_reset(config, api, store):
+    store.value = {"identity": {"base_url": "https://elsewhere.test", "project_id": RESULT}}
     with pytest.raises(IntegrationConfigurationError, match="Reset Monitor"):
         await make_monitor(config, api, store).collect()
+    store.value = {"identity": {"base_url": "https://elsewhere.test", "source": "global_land_change"}}
+    with pytest.raises(IntegrationConfigurationError, match="Reset Monitor"):
+        await make_monitor(config, api, store).collect()
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_update_is_sent_again_next_month(config, api, store, cdn):
+    cdn.detections[RUN] = [detection()]
+    await make_monitor(config, api, store).collect()
+    grown = detection(end="2026-11-30", pixels=25)
+    cdn.detections[NEXT_RUN] = [grown]
+    cdn.newest = NEXT_RUN
+    failing = make_monitor(config, api, store, NOW + dt.timedelta(days=30))
+    failing.sender.update = AsyncMock(side_effect=IntegrationBadResponseError("bad", status_code=400))
+    assert (await failing.collect())["events_updated"] == 0
+    # The month after finds the change as it was: the event never got it, so it goes again.
+    cdn.detections["20270201"] = [grown]
+    cdn.newest = "20270201"
+    later = make_monitor(config, api, store, NOW + dt.timedelta(days=60))
+    assert (await later.collect())["events_updated"] == 1
 
 
 @pytest.mark.asyncio
@@ -280,44 +364,102 @@ async def test_status_names_the_newest_run(config, api, store, cdn):
 
 
 @pytest.mark.asyncio
+async def test_status_names_an_earlier_run_still_being_read(config, api, store, cdn):
+    cdn.detections[RUN] = [detection("a"), detection("b", x=10.7), detection("c", x=10.9)]
+    await make_monitor(config, api, store).collect()
+    cdn.newest = NEXT_RUN
+    status = await make_monitor(config, api, store).status()
+    assert status["reading_run"] == RUN and status["monitor_status"] == "collecting"
+    assert status["offset"] == 2
+    assert f"still reading run {RUN}; run {NEXT_RUN} is read after it" in status["next_step"]
+
+
+@pytest.mark.asyncio
+async def test_status_counts_only_runs(config, api, store):
+    store.value = tasked_state()
+    status = await make_monitor(config, api, store).status()
+    assert status["runs_read"] == 0 and status["reading_run"] is None
+
+
+@pytest.mark.asyncio
 async def test_status_without_a_published_run_says_so(config, api, store, cdn):
     cdn.newest = None
     status = await make_monitor(config, api, store).status()
     assert status["land_change_run"] is None and "No land change run" in status["next_step"]
 
 
-def test_deployment_token_comes_first(monkeypatch):
-    integration = SimpleNamespace(configurations=[])
+TRUSTED = "https://olmoearth.allenai.org"
+
+
+@pytest.fixture
+def deployment(monkeypatch):
     monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", "deployment-token")
-    assert api_token(integration, reads_global_map=True) == "deployment-token"
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN_ORIGINS", [TRUSTED])
+
+
+def integration_at(base_url=TRUSTED):
+    return SimpleNamespace(configurations=[], base_url=base_url)
+
+
+def saved(monkeypatch, token=None):
+    config = AuthenticateConfig(api_token=token)
+    monkeypatch.setattr(handlers, "get_auth_config", lambda integration: config)
+
+
+def test_deployment_token_comes_first(deployment, monkeypatch):
+    saved(monkeypatch, "saved")
+    assert api_token(integration_at(), reads_global_map=True) == "deployment-token"
+    assert api_token(integration_at(TRUSTED + "/"), reads_global_map=True) == "deployment-token"
     # Authenticate checks the token it was given, or else the deployment's.
     given = AuthenticateConfig(api_token=SecretStr("given"))
-    assert api_token(integration, given) == "given"
-    assert api_token(integration, AuthenticateConfig()) == "deployment-token"
+    assert api_token(integration_at(), given) == "given"
+    assert api_token(integration_at(), AuthenticateConfig()) == "deployment-token"
 
 
-def test_the_deployment_token_never_acts_in_an_integrations_own_projects(monkeypatch):
+@pytest.mark.parametrize("base_url", [
+    "https://attacker.test", "http://olmoearth.allenai.org", "https://olmoearth.allenai.org.evil.test",
+    "https://olmoearth.allenai.org:8443", None,
+])
+def test_the_deployment_token_goes_only_to_trusted_origins(deployment, monkeypatch, base_url):
+    # The integration's owner sets its base URL; the shared token never follows it
+    # elsewhere. A saved token is used, or the action stops.
+    saved(monkeypatch, "saved")
+    assert api_token(integration_at(base_url), reads_global_map=True) == "saved"
+    saved(monkeypatch)
+    with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
+        api_token(integration_at(base_url), reads_global_map=True)
+    with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
+        api_token(integration_at(base_url), AuthenticateConfig())
+
+
+def test_the_deployment_token_never_acts_in_an_integrations_own_projects(deployment, monkeypatch):
     # Listing projects and models, and weekly monitors, use only the saved token:
     # the deployment's is shared by every organization.
-    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", "deployment-token")
-    monkeypatch.setattr(
-        handlers, "get_auth_config", lambda integration: AuthenticateConfig(api_token=SecretStr("saved"))
-    )
-    assert api_token(object()) == "saved"
-    monkeypatch.setattr(handlers, "get_auth_config", lambda integration: AuthenticateConfig())
+    saved(monkeypatch, "saved")
+    assert api_token(integration_at()) == "saved"
+    saved(monkeypatch)
     with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
-        api_token(object())
+        api_token(integration_at())
 
 
 def test_without_a_deployment_token_the_saved_one_is_used(monkeypatch):
     monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", None)
-    monkeypatch.setattr(
-        handlers, "get_auth_config", lambda integration: AuthenticateConfig(api_token=SecretStr("saved"))
-    )
-    assert api_token(object(), reads_global_map=True) == "saved"
-    monkeypatch.setattr(handlers, "get_auth_config", lambda integration: AuthenticateConfig())
+    saved(monkeypatch, "saved")
+    assert api_token(integration_at(), reads_global_map=True) == "saved"
+    saved(monkeypatch)
     with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
-        api_token(object(), reads_global_map=True)
+        api_token(integration_at(), reads_global_map=True)
+
+
+@pytest.mark.parametrize("blank", ["", "   ", SecretStr("")])
+def test_a_blank_saved_token_is_no_token(deployment, monkeypatch, blank):
+    # The portal's password field submits "" when left empty.
+    assert AuthenticateConfig(api_token=blank).api_token is None
+    saved(monkeypatch, blank)
+    assert api_token(integration_at(), AuthenticateConfig(api_token=blank)) == "deployment-token"
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", None)
+    with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
+        api_token(integration_at(), reads_global_map=True)
 
 
 def test_monthly_monitors_read_the_global_map_with_weekly_offered(config, monkeypatch):

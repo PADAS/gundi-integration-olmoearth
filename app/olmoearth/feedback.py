@@ -18,7 +18,8 @@ import json
 from dataclasses import dataclass
 from typing import Optional
 
-from shapely.geometry import shape
+from shapely.geometry import Point, shape
+from shapely.ops import unary_union
 
 from .change_events import (
     FEEDBACK_COMMENT_FIELD as COMMENT_FIELD,
@@ -65,9 +66,44 @@ def _issues(value) -> list[str]:
         value = value.replace("\n", ",").split(",")
     if not isinstance(value, list):
         return []
-    picked = {str(item).strip().lower() for item in value}
+    # EarthRanger's v1 event types export a multi-select as {"name", "value"} items.
+    value = [item.get("value", item.get("name")) if isinstance(item, dict) else item for item in value]
+    picked = {str(item).strip().lower() for item in value if item is not None}
     # In Studio's order, whatever order they were picked in.
     return [line for label, line in ISSUE_LINES.items() if label in picked]
+
+
+def _event_point(event: dict) -> Optional[Point]:
+    """A point on the event's change: inside its polygon, or its location for an
+    event without one. None if neither can be read, so one malformed event leaves
+    the rest of an export to be read."""
+    geometry = event.get("geometry") or {}
+    try:
+        if geometry.get("type") == "Feature":
+            geometry = geometry.get("geometry") or {}
+        elif geometry.get("type") == "FeatureCollection":
+            parts = [
+                shape(feature["geometry"])
+                for feature in geometry.get("features") or []
+                if feature.get("geometry")
+            ]
+            union = unary_union(parts) if parts else None
+            if union is not None and not union.is_empty:
+                return union.representative_point()
+            geometry = {}
+        if geometry:
+            geom = shape(geometry)
+            if not geom.is_empty:
+                return geom.representative_point()
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    location = event.get("location") or {}
+    try:
+        lat = location.get("latitude", location.get("lat"))
+        lon = location.get("longitude", location.get("lon"))
+        return Point(float(lon), float(lat)) if lat is not None and lon is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def feedback_from_event(event: dict) -> Optional[Feedback]:
@@ -75,7 +111,8 @@ def feedback_from_event(event: dict) -> Optional[Feedback]:
 
     ``event`` is the event as EarthRanger keeps it: its ``id``, ``event_details``
     (the form's fields and what the connector sent) and its polygon, as a GeoJSON
-    geometry or Feature under ``geometry``.
+    geometry, Feature or FeatureCollection under ``geometry``, or else its
+    ``location``. An event whose position cannot be read has no feedback.
     """
     details = event.get("event_details") or {}
     rating = RATINGS.get(str(details.get(CORRECT_FIELD) or "").strip().lower())
@@ -84,12 +121,9 @@ def feedback_from_event(event: dict) -> Optional[Feedback]:
     prediction_id = details.get("prediction_id")
     if event.get("id") is None or not prediction_id:
         return None
-    geometry = event.get("geometry") or {}
-    if geometry.get("type") == "Feature":
-        geometry = geometry.get("geometry") or {}
-    if not geometry:
+    point = _event_point(event)
+    if point is None:
         return None
-    point = shape(geometry).representative_point()
     # A Yes keeps only the comment, as in Studio.
     lines = [] if rating == 1 else _issues(details.get(ISSUES_FIELD))
     comment = " ".join(str(details.get(COMMENT_FIELD) or "").split())

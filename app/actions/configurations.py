@@ -31,6 +31,13 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
         ui_options=UIOptions(widget="password"),
     )
 
+    @pydantic.validator("api_token", pre=True)
+    def blank_token_is_none(cls, value):
+        # The portal's password field submits "" when left empty, which the form
+        # allows; it means no token of the integration's own.
+        secret = value.get_secret_value() if isinstance(value, pydantic.SecretStr) else value
+        return None if isinstance(secret, str) and not secret.strip() else value
+
 
 class Cadence(str, Enum):
     WEEKLY = "weekly"
