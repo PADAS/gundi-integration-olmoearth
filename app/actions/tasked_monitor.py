@@ -1145,7 +1145,11 @@ class Monitor:
         unstarted = None
         try:
             await self._start_next_job()
-        except IntegrationConfigurationError as exc:
+        except (
+            IntegrationConfigurationError,
+            IntegrationBadResponseError,
+            IntegrationConnectionError,
+        ) as exc:
             # Raised once the run has done what it can: a job already started is
             # still read, and thumbnails of events already sent still go out.
             unstarted = exc

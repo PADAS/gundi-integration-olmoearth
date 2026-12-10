@@ -27,7 +27,9 @@ from .ledger import CREATE, UPDATE, AlertRecord, EventUpdate, alert_key, route
 # site_id is "gh7:" plus the 7-character geohash (a cell about 150 m across) of a
 # point inside the polygon. A site that drifts or grows across a cell edge gets a
 # second ID and is reported as new. A stand-in until OlmoEarth assigns its own site
-# or track IDs; the scheme prefix keeps the two kinds of ID from colliding.
+# or track IDs; the scheme prefix keeps the kinds of ID from colliding. A detection
+# that names its own sites (Detection.sites) is keyed to one of those instead: see
+# site_of.
 SITE_PRECISION = 7
 
 # How precise the LCC model's change dates are. A property of the model, not a
@@ -173,8 +175,28 @@ def event_id(integration_id: str, result_id: str, detection_id: str) -> str:
     return str(uuid5(NAMESPACE_URL, f"{integration_id}:{result_id}:{detection_id}"))
 
 
-def build_event(detection: Detection, context: EventContext) -> dict:
-    """Build the Gundi event for one monitored detection.
+def site_of(detection: Detection, position_site: str, alerts: dict[str, AlertRecord]) -> str:
+    """The site a detection's change is keyed to.
+
+    A detection that names its sites covers several (the global map's tiles), and
+    its position moves when it gains one. So it is keyed to a site already alerted
+    for its change type, which keeps a grown change on its first event, and else to
+    its first. Its position is tried last, for events keyed before sites were named.
+    A change whose keyed site drops out of it is reported as new.
+    """
+    if not detection.sites:
+        return position_site
+    for site in (*detection.sites, position_site):
+        if alert_key(site, detection.change_type) in alerts:
+            return site
+    return detection.sites[0]
+
+
+def build_event(
+    detection: Detection, context: EventContext, alerts: Optional[dict[str, AlertRecord]] = None
+) -> dict:
+    """Build the Gundi event for one monitored detection. ``alerts`` are the changes
+    already alerted, which decide the site of a detection that covers several.
 
     Performs no persistence or network operations.
     """
@@ -185,7 +207,9 @@ def build_event(detection: Detection, context: EventContext) -> dict:
             f"Detection {detection.id} geometry is not a valid regional polygon."
         ) from exc
     point = geom.representative_point()
-    site = f"gh{SITE_PRECISION}:{geohash(point.y, point.x, SITE_PRECISION)}"
+    site = site_of(
+        detection, f"gh{SITE_PRECISION}:{geohash(point.y, point.x, SITE_PRECISION)}", alerts or {}
+    )
     # The form's fields are text, so a list (the global map's pre_change lists all a
     # change lost) arrives as one.
     props = {
@@ -272,7 +296,7 @@ def plan_events(
     """
     events, updates = [], []
     for detection in detections:
-        event = build_event(detection, context)
+        event = build_event(detection, context, alerts)
         details = event["event_details"]
         key = alert_key(details["site_id"], detection.change_type)
         action = route(

@@ -12,7 +12,7 @@ import pytest
 from shapely.geometry import box, mapping, shape
 
 from app.olmoearth import land_change as lc
-from app.services.errors import IntegrationConfigurationError
+from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
 
 BASE = "https://cdn.test/land-change"
 LEVEL = lc.DETECTION_LEVEL
@@ -277,3 +277,53 @@ async def test_read_detections_end_to_end(bucket):
     assert found.properties["changed_pixels"] == 20
     assert found.properties["oe_land_change_run"] == "20261201"
     assert bucket.ranges > 0
+
+
+def test_selecting_every_type_keeps_types_the_form_does_not_name():
+    area = area_over((0, 0), (1, 0), (2, 0))
+    found = detections(
+        [row(tile()), row(tile(1), post="burned"), row(tile(2), post="none")],
+        area, types=(lc.EVERY_CHANGE_TYPE,),
+    )
+    assert sorted(d.change_type for d in found) == ["burned", "new_mining_or_quarry"]
+
+
+def test_a_detection_names_its_tiles_as_sites():
+    area = area_over((0, 0), (1, 0))
+    (found,) = detections([row(tile()), row(tile(1))], area)
+    assert found.sites == (f"tile:{LEVEL}-{X}-{Y}", f"tile:{LEVEL}-{X + 1}-{Y}")
+
+
+def test_an_area_too_large_to_read_is_a_configuration_error():
+    huge = mapping(box(10, 10, 15, 15))
+    with pytest.raises(IntegrationConfigurationError, match="too large"):
+        lc.check_area(huge)
+    with pytest.raises(IntegrationConfigurationError, match="too large"):
+        lc.tiles_in_area(huge)
+    lc.check_area(mapping(box(10, 10, 12, 12)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manifest", [b"{half", b"{}", b'{"run_date": "soon"}', b"[]"])
+async def test_an_unreadable_newest_run_is_passed_over(bucket, manifest):
+    bucket.add_run("20261201")
+    bucket.add_run("20270101")
+    bucket.files["20270101/lcc_counts_v1/manifest.json"] = manifest
+    assert (await lc.find_run(BASE)).id == "20261201"
+    # Asked for by name, it is an error, not another run.
+    with pytest.raises(IntegrationBadResponseError, match="20270101"):
+        await lc.find_run(BASE, pinned="20270101")
+
+
+@pytest.mark.asyncio
+async def test_a_newest_run_in_another_grid_is_passed_over(bucket):
+    bucket.add_run("20261201")
+    bucket.add_run("20270101", grid="s2")
+    assert (await lc.find_run(BASE)).id == "20261201"
+
+
+@pytest.mark.asyncio
+async def test_no_readable_run_is_a_bad_response(bucket):
+    bucket.add_run("20261201", grid="s2")
+    with pytest.raises(IntegrationBadResponseError, match="grid"):
+        await lc.find_run(BASE)

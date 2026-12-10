@@ -14,6 +14,7 @@ one detection. No account or token is needed.
 import asyncio
 import bisect
 import io
+import logging
 import math
 import re
 import xml.etree.ElementTree as ElementTree
@@ -25,6 +26,7 @@ from typing import Iterable, Optional
 import httpx
 from shapely.geometry import box, mapping, shape
 from shapely.ops import unary_union
+from shapely.prepared import prep
 
 from app.services.errors import (
     IntegrationBadResponseError,
@@ -33,6 +35,8 @@ from app.services.errors import (
 )
 
 from .detection import CHANGE_DATE_PROPERTY, CHANGE_END_PROPERTY, Detection
+
+logger = logging.getLogger(__name__)
 
 COUNTS_FOLDER = "lcc_counts_v1"
 MANIFEST = f"{COUNTS_FOLDER}/manifest.json"
@@ -48,6 +52,14 @@ DETECTION_LEVEL = 16
 # Changes the Land Change page shows by default: its minimum confidence, in percent.
 # A row counts pixels whose confidence is at least its confidence_min.
 MIN_CONFIDENCE_PCT = 50
+# The most tiles a monitor's area may span (counted over its bounding box): about
+# 90,000 square km at the equator. Every tile is tested against the area and looked
+# up in the counts on each read, so a far larger area would never finish one.
+MAX_AREA_TILES = 250_000
+# Selected in place of names: every change the map holds, whatever its legend names.
+EVERY_CHANGE_TYPE = "*"
+# Legend entries that are not a change, which selecting every type leaves out.
+NOT_A_CHANGE = {"none", "nodata"}
 # Names monitors saved before the global map's legend may have selected, and the
 # global map's name for each.
 LEGACY_CHANGE_TYPES = {
@@ -167,14 +179,36 @@ def xy_bounds(x: int, y: int, level: int) -> tuple[float, float, float, float]:
     return _lng_of(x, level), _lat_of(y + 1, level), _lng_of(x + 1, level), _lat_of(y, level)
 
 
-def tiles_in_area(area: dict, level: int = DETECTION_LEVEL) -> dict[int, tuple[int, int]]:
-    """The tiles at ``level`` that overlap a GeoJSON polygon, as ID to (x, y)."""
-    geom = shape(area)
+def _tile_range(geom, level: int) -> tuple[int, int, int, int]:
+    """The first and last tile column, then row, of a shape's bounding box."""
     west, south, east, north = geom.bounds
     n = 1 << level
     clamp = lambda v: min(n - 1, max(0, math.floor(v)))  # noqa: E731
-    x0, x1 = clamp(_x_of(west, level)), clamp(_x_of(east, level))
-    y0, y1 = clamp(_y_of(north, level)), clamp(_y_of(south, level))
+    return (
+        clamp(_x_of(west, level)), clamp(_x_of(east, level)),
+        clamp(_y_of(north, level)), clamp(_y_of(south, level)),
+    )
+
+
+def check_area(area: dict, level: int = DETECTION_LEVEL) -> None:
+    """Refuse an area too large to read (MAX_AREA_TILES)."""
+    x0, x1, y0, y1 = _tile_range(shape(area), level)
+    spanned = (x1 - x0 + 1) * (y1 - y0 + 1)
+    if spanned > MAX_AREA_TILES:
+        raise IntegrationConfigurationError(
+            f"The area of interest is too large for a monthly monitor: it spans "
+            f"{spanned:,} tiles of the land change map, and at most {MAX_AREA_TILES:,} "
+            "can be read. Use a smaller area, or one monitor for each part of it."
+        )
+
+
+def tiles_in_area(area: dict, level: int = DETECTION_LEVEL) -> dict[int, tuple[int, int]]:
+    """The tiles at ``level`` that overlap a GeoJSON polygon, as ID to (x, y).
+    Blocking for a large area; run it in a thread."""
+    check_area(area, level)
+    geom = shape(area)
+    x0, x1, y0, y1 = _tile_range(geom, level)
+    geom = prep(geom)
     tiles = {}
     for y in range(y0, y1 + 1):
         for x in range(x0, x1 + 1):
@@ -227,19 +261,28 @@ async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Option
     if response.status_code in (403, 404):
         return None
     _raise_for_status(response, f"land change run {run_id}")
-    manifest = response.json()
+    try:
+        manifest = response.json()
+        run_date = date.fromisoformat(manifest["run_date"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IntegrationBadResponseError(
+            f"Land change run {run_id} has a manifest that cannot be read ({exc!r})."
+        ) from exc
     if manifest.get("grid") != COUNTS_GRID:
         raise IntegrationBadResponseError(
             f"Land change run {run_id} counts in grid {manifest.get('grid')!r}, "
             f"not {COUNTS_GRID}."
         )
-    return LandChangeRun(
-        id=run_id, run_date=date.fromisoformat(manifest["run_date"]), manifest=manifest
-    )
+    return LandChangeRun(id=run_id, run_date=run_date, manifest=manifest)
 
 
 async def find_run(base_url: str, pinned: Optional[str] = None) -> LandChangeRun:
-    """The run monitors read: ``pinned`` if set, else the newest complete one."""
+    """The run monitors read: ``pinned`` if set, else the newest complete one.
+
+    A run whose manifest cannot be read is passed over for the one before it, so one
+    bad publication does not stop every monitor; it is read once it is fixed.
+    """
+    unreadable = None
     async with _async_client() as http:
         if pinned:
             run = await get_run(http, base_url, pinned)
@@ -249,9 +292,19 @@ async def find_run(base_url: str, pinned: Optional[str] = None) -> LandChangeRun
                 )
             return run
         for run_id in await list_run_ids(http, base_url):
-            run = await get_run(http, base_url, run_id)
+            try:
+                run = await get_run(http, base_url, run_id)
+            except IntegrationBadResponseError as exc:
+                if exc.status_code is not None:
+                    # The CDN failed, not the run: an older run would fail the same.
+                    raise
+                logger.warning("Passing over land change run %s: %s", run_id, exc)
+                unreadable = unreadable or exc
+                continue
             if run is not None:
                 return run
+    if unreadable:
+        raise unreadable
     raise IntegrationConfigurationError(f"No land change run is published at {base_url}/.")
 
 
@@ -359,8 +412,17 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
 # Detections ----------------------------------------------------------------------
 
 
-def wanted_change_types(selected_types: Iterable[str]) -> set[str]:
-    return {LEGACY_CHANGE_TYPES.get(name, name) for name in selected_types}
+def wanted_change_types(selected_types: Iterable[str]) -> Optional[set[str]]:
+    """The global map's names for the selected types; None for every type."""
+    selected = set(selected_types)
+    if EVERY_CHANGE_TYPE in selected:
+        return None
+    return {LEGACY_CHANGE_TYPES.get(name, name) for name in selected}
+
+
+def tile_site(x: int, y: int, level: int = DETECTION_LEVEL) -> str:
+    """A tile as a site ID (Detection.sites)."""
+    return f"tile:{level}-{x}-{y}"
 
 
 def _what_was_lost(rows: list[dict]) -> list[str]:
@@ -406,7 +468,7 @@ def detections_from_counts(
     per_tile = defaultdict(lambda: defaultdict(list))
     for row in rows:
         if (
-            row["post_change"] in wanted
+            (row["post_change"] not in NOT_A_CHANGE if wanted is None else row["post_change"] in wanted)
             and row["confidence_min"] >= MIN_CONFIDENCE_PCT
             and row["pixel_count"] > 0
             and not (changes_since and row["start_from"] < changes_since)
@@ -435,6 +497,9 @@ def detections_from_counts(
                     geometry=mapping(outline),
                     change_type=change_type,
                     changed_on=first,
+                    # Its tiles: a change that gains a tile next month still covers
+                    # the tile its event is keyed to.
+                    sites=tuple(tile_site(x, y, level) for x, y in group),
                     properties={
                         "post_change": change_type,
                         "pre_change": _what_was_lost(group_rows),

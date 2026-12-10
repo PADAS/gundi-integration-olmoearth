@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from app.olmoearth.change_events import EventContext, build_event, event_id, event_update
+from app.olmoearth.change_events import (
+    EventContext,
+    build_event,
+    event_id,
+    event_update,
+    plan_events,
+)
 from app.olmoearth.detection import Detection, InvalidDetectionError
 from app.olmoearth.ledger import CREATE, UPDATE, AlertRecord, alert_key, route
 
@@ -179,3 +185,39 @@ def test_update_leaves_a_users_answer_alone():
     )
     details = event_update(build_event(detection(), context("run-2")), alert)["event_details"]
     assert not any(name.startswith("oe_feedback") for name in details)
+
+
+def tile_detection(*sites, x=1.0):
+    geometry = {
+        "type": "Polygon",
+        "coordinates": [[[x, 1.0], [x + 0.01, 1.0], [x + 0.01, 1.01], [x, 1.01], [x, 1.0]]],
+    }
+    return Detection(
+        id=f"mining:{sites[0]}", geometry=geometry, change_type="mining",
+        changed_on=dt.date(2026, 3, 1), properties={"ts_start": "2026-03-01"}, sites=sites,
+    )
+
+
+def test_a_change_that_gains_a_site_keeps_its_event():
+    alerts = {}
+    (first,), _ = plan_events([tile_detection("tile:16-5-5")], context(), alerts)
+    assert first["event_details"]["site_id"] == "tile:16-5-5"
+    alerts["tile:16-5-5:mining"].gundi_event_id = "gundi-1"
+    # Next run it has grown west: a new first tile, and its outline (so the point
+    # inside it) has moved.
+    grown = tile_detection("tile:16-4-5", "tile:16-5-5", x=0.99)
+    events, (update,) = plan_events([grown], context("run-2"), alerts)
+    assert events == [] and update.event_id == "gundi-1"
+    assert update.changes["event_details"]["site_id"] == "tile:16-5-5"
+    assert list(alerts) == ["tile:16-5-5:mining"]
+
+
+def test_a_change_alerted_by_its_position_keeps_its_event():
+    # An event keyed before detections named their sites.
+    alerts = {}
+    plain = detection(geometry=tile_detection("tile:16-5-5").geometry)
+    (first,), _ = plan_events([plain], context(), alerts)
+    (key,) = alerts
+    alerts[key].gundi_event_id = "gundi-1"
+    events, updates = plan_events([tile_detection("tile:16-5-5")], context("run-2"), alerts)
+    assert events == [] and len(updates) == 1 and list(alerts) == [key]

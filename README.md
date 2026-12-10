@@ -61,7 +61,9 @@ newest run and how far the monitor has read it.
 
 A monitor reads the counts of the level-16 tiles (about 600 m across at the equator) that
 overlap its area, reading only the Parquet footers and row groups that hold them. It keeps
-pixels at least 50% confident (the Land Change page's default), of the selected change types,
+pixels at least 50% confident (the Land Change page's default), of the selected change types
+(**Select all change types** reads every change the map holds, including ones the list does
+not name),
 starting on or after the cutoff date. Neighbouring tiles that saw the same change type
 become one detection:
 

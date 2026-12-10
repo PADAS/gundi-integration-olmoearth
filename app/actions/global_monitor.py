@@ -123,6 +123,9 @@ class GlobalMonitor(Monitor):
         run = await current_run()
         if any(job.result_id == run.id for job in run_jobs(self.state)):
             return
+        # Before the run becomes a job, so an area too large to read says so here
+        # instead of failing every read of it.
+        land_change.check_area(self.config.area_of_interest)
         self.state.jobs.append(
             Job(
                 name=f"{RUN_JOB_PREFIX}{run.id}",
@@ -130,7 +133,11 @@ class GlobalMonitor(Monitor):
                 prediction_id=run.id,
                 reference_time=run.run_date.isoformat(),
                 model_id=GLOBAL_MODEL,
-                selected_types=self.config.selected_types,
+                # "Select all" means every change the map holds: its legend has
+                # names the form's list, the tasked model's, does not.
+                selected_types=[land_change.EVERY_CHANGE_TYPE]
+                if self.config.select_all_types
+                else self.config.selected_types,
                 include_thumbnails=self.config.include_thumbnails,
                 area_of_interest=self.config.area_of_interest,
                 changes_since=self.config.changes_since,

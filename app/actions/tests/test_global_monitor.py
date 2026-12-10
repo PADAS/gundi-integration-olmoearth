@@ -61,7 +61,9 @@ class Cdn:
     async def read_detections(self, base_url, run, area, selected_types, changes_since=None):
         self.reads.append(run.id)
         wanted = land_change.wanted_change_types(selected_types)
-        return [d for d in self.detections[run.id] if d.change_type in wanted]
+        return [
+            d for d in self.detections[run.id] if wanted is None or d.change_type in wanted
+        ]
 
 
 @pytest.fixture(autouse=True)
@@ -539,3 +541,37 @@ async def test_without_a_token_events_go_out_and_thumbnails_are_skipped(api, sto
     api.search_scenes.assert_not_called()
     logged = monitor_module.log_action_activity.call_args_list[-1].args[2]
     assert "Satellite attachments skipped for 1 event(s)" in logged
+
+
+@pytest.mark.asyncio
+async def test_select_all_reads_every_type_the_map_holds(api, store, cdn):
+    cdn.detections[RUN] = [detection(change_type="burned")]
+    config = PullEventsConfig(area_of_interest=AREA)
+    monitor = make_monitor(config, api, store)
+    assert (await monitor.collect())["events_sent"] == 1
+    assert monitor.state.jobs[0].selected_types == [land_change.EVERY_CHANGE_TYPE]
+
+
+@pytest.mark.asyncio
+async def test_an_area_too_large_starts_no_run(api, store, cdn):
+    config = PullEventsConfig(area_of_interest={
+        "type": "Polygon",
+        "coordinates": [[[10, 10], [15, 10], [15, 15], [10, 15], [10, 10]]],
+    })
+    monitor = make_monitor(config, api, store)
+    with pytest.raises(IntegrationConfigurationError, match="too large"):
+        await monitor.collect()
+    assert monitor.state.jobs == [] and cdn.reads == []
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_run_still_delivers_waiting_thumbnails(config, api, store, cdn, monkeypatch):
+    async def unreadable(base_url, pinned=None):
+        raise IntegrationBadResponseError("Land change run 20270101 has a manifest that cannot be read.")
+
+    monkeypatch.setattr(land_change, "find_run", unreadable)
+    monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(return_value=0)
+    with pytest.raises(IntegrationBadResponseError, match="manifest"):
+        await monitor.collect()
+    monitor.deliver_thumbnails.assert_awaited_once()
