@@ -7,6 +7,12 @@ from .base import env
 # public. It is shared by every organization, so it is never used in an integration's
 # own projects (handlers.api_token). Unset, a monthly monitor falls back to the token
 # saved in its Authenticate action.
+#
+# In a deployment the token is a mounted secret file, named by
+# OLMOEARTH_API_TOKEN_FILE and read each time a token is needed, so that a replaced
+# token is picked up without a restart. When a file is named, OLMOEARTH_API_TOKEN is
+# not used. OLMOEARTH_API_TOKEN holds the token itself, for running locally.
+OLMOEARTH_API_TOKEN_FILE = env.str("OLMOEARTH_API_TOKEN_FILE", None)
 OLMOEARTH_API_TOKEN = env.str("OLMOEARTH_API_TOKEN", None)
 
 # The OlmoEarth origins OLMOEARTH_API_TOKEN may be sent to. An integration's owner

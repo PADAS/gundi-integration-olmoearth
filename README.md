@@ -36,10 +36,24 @@ repository):
 
 | Setting | What it is |
 | --- | --- |
-| `OLMOEARTH_API_TOKEN` | The connector's own OlmoEarth API key. Monthly monitors use it only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when it is unset. With neither, they still send events, without thumbnails. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. |
-| `OLMOEARTH_API_TOKEN_ORIGINS` | The OlmoEarth origins `OLMOEARTH_API_TOKEN` may be sent to, comma-separated. Defaults to `https://olmoearth.allenai.org`. An integration's owner sets its base URL, so an integration pointed anywhere else needs a token of its own. |
+| `OLMOEARTH_API_TOKEN_FILE` | The path of a file holding the connector's own OlmoEarth API key. Monthly monitors use the key only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when the connector has none. With neither, they still send events, without thumbnails. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. The file is read each time the key is needed. |
+| `OLMOEARTH_API_TOKEN` | The same key, given directly, for running locally. Ignored when `OLMOEARTH_API_TOKEN_FILE` is set. |
+| `OLMOEARTH_API_TOKEN_ORIGINS` | The OlmoEarth origins the connector's own key may be sent to, comma-separated. Defaults to `https://olmoearth.allenai.org`. An integration's owner sets its base URL, so an integration pointed anywhere else needs a token of its own. |
 | `OLMOEARTH_LAND_CHANGE_URL` | Where the runs are published. Defaults to the CDN above. |
 | `OLMOEARTH_LAND_CHANGE_RUN` | Optional. A run (`YYYYMMDD`) to read instead of the newest, to hold monitors on one run or roll back. Unset, monitors follow the newest run. |
+
+In Gundi's deployment the key is the `olmoearth-api-token` secret in Secret Manager, mounted
+into the service as the file `OLMOEARTH_API_TOKEN_FILE` names. To replace it, add a new
+version to the secret in each environment's project. Nothing is redeployed or restarted:
+the next action that needs the key reads the new one.
+
+```bash
+read -rs TOKEN && printf %s "$TOKEN" | gcloud secrets versions add olmoearth-api-token --project <project> --data-file=-
+```
+
+A key file that is missing or empty stops the actions that need the key, with "The
+connector's own OlmoEarth API token could not be read"; the key in `OLMOEARTH_API_TOKEN`
+is not used in its place.
 
 A monthly monitor saved when monthly monitors submitted their own predictions carries on
 without a reset. On its first Collect LCC Events run it keeps its alerted changes, any page

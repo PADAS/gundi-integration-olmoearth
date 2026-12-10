@@ -8,7 +8,7 @@ untracked environment file, not these examples.
 | Setting | Example | Where to enter it |
 | --- | --- | --- |
 | OlmoEarth environment URL | `olmoearth-site.json` | Integration site/base URL |
-| OlmoEarth API token | `olmoearth-auth.json` | Authenticate action, only when the deployment sets no `OLMOEARTH_API_TOKEN` |
+| OlmoEarth API token | `olmoearth-auth.json` | Authenticate action, only when the deployment has no token of its own (`OLMOEARTH_API_TOKEN_FILE`) |
 | A monthly monitor: area and classes | `lcc-monitor.json` | Collect LCC Events action |
 | A weekly monitor (paused): project, model, area, cadence, start date and classes | `lcc-monitor-weekly.json` | Collect LCC Events action |
 | Gundi OAuth client ID/secret, issuer/audience and API URLs | `../local/.env.local.example` | Copy to `local/.env.local` for the runner |
