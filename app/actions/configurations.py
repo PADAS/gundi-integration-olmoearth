@@ -22,7 +22,7 @@ from .core import (
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
     # Monthly monitors read the public land change map and render thumbnails with the
-    # deployment's OLMOEARTH_API_TOKEN when it is set. Everything that works in the integration's own OlmoEarth
+    # deployment's own token (OLMOEARTH_API_TOKEN_FILE) when it is set. Everything that works in the integration's own OlmoEarth
     # projects (the project and model lists, weekly monitors) needs this token.
     api_token: Optional[pydantic.SecretStr] = FieldWithUIOptions(
         None,

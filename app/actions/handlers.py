@@ -4,6 +4,7 @@ Only tasked monitors exist so far; this module will pick a monitor by the form's
 "How often" choice once global monitors arrive.
 """
 
+import logging
 from datetime import datetime, timezone
 from typing import Awaitable, Callable, Optional
 from urllib.parse import urlsplit
@@ -33,6 +34,7 @@ from .global_monitor import GlobalMonitor
 from .tasked_monitor import Monitor, reset_monitor
 from .tasked_state import STATE_ACTION, JobStatus
 
+logger = logging.getLogger(__name__)
 state_manager = IntegrationStateManager()
 # The runner cancels every action after MAX_ACTION_EXECUTION_TIME, so a run always
 # releases the lock before it expires; the expiry only frees a lock a crash left behind.
@@ -66,42 +68,76 @@ def _origin(url: Optional[str]) -> Optional[str]:
     return f"{parts.scheme.lower()}://{parts.hostname.lower()}{port}"
 
 
+UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE = (
+    "The connector's own OlmoEarth API token could not be read. This is a problem "
+    "with the deployment, not with this integration's settings."
+)
+
+
+def _deployment_token() -> Optional[str]:
+    """The deployment's token, or None when the deployment has none.
+
+    A deployment mounts the token as a file (OLMOEARTH_API_TOKEN_FILE) and this reads
+    it on every call rather than once at startup: the mount always holds the newest
+    secret version, which is how a replaced token reaches a running service. When a
+    file is named, the token in the environment is not used in its place, because
+    that is the token the file was meant to replace.
+    """
+    if not settings.OLMOEARTH_API_TOKEN_FILE:
+        return settings.OLMOEARTH_API_TOKEN or None
+    try:
+        with open(settings.OLMOEARTH_API_TOKEN_FILE, encoding="utf-8") as token_file:
+            token = token_file.read().strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        # Neither the path nor the error text goes into a message a portal user reads.
+        logger.error("Could not read the deployment's token file: %s", type(exc).__name__)
+        raise IntegrationConfigurationError(UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE)
+    if not token:
+        logger.error("The deployment's token file is empty.")
+        raise IntegrationConfigurationError(UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE)
+    return token
+
+
 def deployment_token(base_url: Optional[str]) -> Optional[str]:
     """The deployment's token, if it may be sent to ``base_url``: only to an origin
     in OLMOEARTH_API_TOKEN_ORIGINS, since the integration's owner sets its base URL."""
-    token = settings.OLMOEARTH_API_TOKEN
     trusted = {_origin(url) for url in settings.OLMOEARTH_API_TOKEN_ORIGINS} - {None}
     origin = _origin(base_url)
-    return token if token and origin is not None and origin in trusted else None
+    if origin is None or origin not in trusted:
+        return None
+    return _deployment_token()
 
 
 def api_token(integration, auth_config=None, reads_global_map=False) -> str:
     """The OlmoEarth token for one action.
 
     A monthly monitor reads the public land change map and needs a token only for
-    satellite thumbnails, so it uses the deployment's token (OLMOEARTH_API_TOKEN)
-    when one is set and the integration's base URL is a trusted OlmoEarth origin
-    (deployment_token). Every other action works in the integration's own OlmoEarth
-    projects and uses only the token saved in its Authenticate action: the
-    deployment's token is shared by every organization, so it must never list or
-    submit to one organization's projects for another.
+    satellite thumbnails, so it uses the deployment's token (OLMOEARTH_API_TOKEN_FILE,
+    or OLMOEARTH_API_TOKEN) when one is set and the integration's base URL is a
+    trusted OlmoEarth origin (deployment_token). Every other action works in the
+    integration's own OlmoEarth projects and uses only the token saved in its
+    Authenticate action: the deployment's token is shared by every organization, so
+    it must never list or submit to one organization's projects for another.
 
     An Authenticate run checks the token it was given; given none, it checks the
     deployment's, which is what its monthly monitor will use.
+
+    The deployment's token is looked up only where it would be used, so a token file
+    that cannot be read stops the actions that need it and no others.
     """
     testing = auth_config is not None
-    shared = (
-        deployment_token(getattr(integration, "base_url", None))
-        if testing or reads_global_map
-        else None
-    )
-    if reads_global_map and shared:
-        return shared
+    base_url = getattr(integration, "base_url", None)
+    if reads_global_map:
+        shared = deployment_token(base_url)
+        if shared:
+            return shared
     saved = (auth_config or get_auth_config(integration)).api_token
     if saved is not None:
         return saved.get_secret_value()
-    if shared:
-        return shared
+    if testing:
+        shared = deployment_token(base_url)
+        if shared:
+            return shared
     raise IntegrationConfigurationError(
         "No OlmoEarth API token is saved in this integration's Authenticate action."
     )

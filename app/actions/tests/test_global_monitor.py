@@ -393,6 +393,7 @@ TRUSTED = "https://olmoearth.allenai.org"
 
 @pytest.fixture
 def deployment(monkeypatch):
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN_FILE", None)
     monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", "deployment-token")
     monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN_ORIGINS", [TRUSTED])
 
@@ -443,6 +444,7 @@ def test_the_deployment_token_never_acts_in_an_integrations_own_projects(deploym
 
 
 def test_without_a_deployment_token_the_saved_one_is_used(monkeypatch):
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN_FILE", None)
     monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", None)
     saved(monkeypatch, "saved")
     assert api_token(integration_at(), reads_global_map=True) == "saved"
@@ -460,6 +462,54 @@ def test_a_blank_saved_token_is_no_token(deployment, monkeypatch, blank):
     monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", None)
     with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
         api_token(integration_at(), reads_global_map=True)
+
+
+@pytest.fixture
+def token_file(deployment, monkeypatch, tmp_path):
+    path = tmp_path / "value"
+    path.write_text("file-token\n")
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN_FILE", str(path))
+    return path
+
+
+def test_the_deployment_token_is_read_from_its_file(token_file):
+    # The file wins over the token in the environment, which it replaces.
+    assert api_token(integration_at(), reads_global_map=True) == "file-token"
+    assert api_token(integration_at(), AuthenticateConfig()) == "file-token"
+
+
+def test_a_replaced_token_file_is_picked_up_without_a_restart(token_file):
+    assert api_token(integration_at(), reads_global_map=True) == "file-token"
+    token_file.write_text("newer-token")
+    assert api_token(integration_at(), reads_global_map=True) == "newer-token"
+
+
+@pytest.mark.parametrize("break_file", [
+    lambda path: path.unlink(),
+    lambda path: path.write_text(" \n"),
+    lambda path: path.write_bytes(b"\xff\xfe"),
+])
+def test_an_unreadable_token_file_stops_the_action(token_file, monkeypatch, break_file):
+    # Neither the environment's token nor the saved one stands in for it, and the
+    # message names no path.
+    break_file(token_file)
+    saved(monkeypatch, "saved")
+    with pytest.raises(IntegrationConfigurationError) as raised:
+        api_token(integration_at(), reads_global_map=True)
+    assert str(token_file) not in str(raised.value)
+    assert "could not be read" in str(raised.value)
+    with pytest.raises(IntegrationConfigurationError, match="could not be read"):
+        api_token(integration_at(), AuthenticateConfig())
+
+
+def test_an_unreadable_token_file_leaves_other_actions_alone(token_file, monkeypatch):
+    # Actions that never use the deployment's token never read its file.
+    token_file.unlink()
+    saved(monkeypatch, "saved")
+    assert api_token(integration_at()) == "saved"
+    given = AuthenticateConfig(api_token=SecretStr("given"))
+    assert api_token(integration_at(), given) == "given"
+    assert api_token(integration_at("https://attacker.test"), reads_global_map=True) == "saved"
 
 
 def test_monthly_monitors_read_the_global_map_with_weekly_offered(config, monkeypatch):
