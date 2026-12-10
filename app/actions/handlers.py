@@ -74,6 +74,11 @@ UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE = (
 )
 
 
+class UnreadableDeploymentToken(IntegrationConfigurationError):
+    """The deployment names a token file that cannot be read. Unlike having no token
+    at all, it is a fault to report, not a monitor that runs without one."""
+
+
 def _deployment_token() -> Optional[str]:
     """The deployment's token, or None when the deployment has none.
 
@@ -91,10 +96,10 @@ def _deployment_token() -> Optional[str]:
     except (OSError, UnicodeDecodeError) as exc:
         # Neither the path nor the error text goes into a message a portal user reads.
         logger.error("Could not read the deployment's token file: %s", type(exc).__name__)
-        raise IntegrationConfigurationError(UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE)
+        raise UnreadableDeploymentToken(UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE)
     if not token:
         logger.error("The deployment's token file is empty.")
-        raise IntegrationConfigurationError(UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE)
+        raise UnreadableDeploymentToken(UNREADABLE_DEPLOYMENT_TOKEN_MESSAGE)
     return token
 
 
@@ -144,9 +149,19 @@ def api_token(integration, auth_config=None, reads_global_map=False) -> str:
 
 
 def client_for(integration, auth_config=None, reads_global_map=False) -> client.OlmoEarthClient:
+    try:
+        token = api_token(integration, auth_config, reads_global_map)
+    except UnreadableDeploymentToken:
+        # A token file that cannot be read is reported, never run without.
+        raise
+    except IntegrationConfigurationError:
+        # A monthly monitor reads the public land change map without a token; only
+        # its thumbnails need one, and they are skipped (Monitor._queue_thumbnails).
+        if not reads_global_map:
+            raise
+        token = None
     return client.OlmoEarthClient(
-        base_url=integration.base_url,
-        api_token=api_token(integration, auth_config, reads_global_map),
+        base_url=integration.base_url, api_token=token, allow_no_token=reads_global_map
     )
 
 

@@ -458,7 +458,13 @@ async def read_detections(
     selected_types: Iterable[str],
     changes_since: Optional[date] = None,
 ) -> list[Detection]:
-    """The run's detections in ``area``."""
-    tiles = tiles_in_area(area)
-    rows = await asyncio.to_thread(read_counts, base_url, run, tiles)
-    return detections_from_counts(rows, tiles, area, run, selected_types, changes_since)
+    """The run's detections in ``area``. All of it runs off the event loop: listing
+    a large area's tiles and joining their outlines is CPU work, and reading the
+    counts blocks on HTTP."""
+
+    def read() -> list[Detection]:
+        tiles = tiles_in_area(area)
+        rows = read_counts(base_url, run, tiles)
+        return detections_from_counts(rows, tiles, area, run, selected_types, changes_since)
+
+    return await asyncio.to_thread(read)

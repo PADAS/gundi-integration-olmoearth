@@ -36,7 +36,7 @@ repository):
 
 | Setting | What it is |
 | --- | --- |
-| `OLMOEARTH_API_TOKEN_FILE` | The path of a file holding the connector's own OlmoEarth API key. Monthly monitors use the key only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when the connector has none. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. The file is read each time the key is needed. |
+| `OLMOEARTH_API_TOKEN_FILE` | The path of a file holding the connector's own OlmoEarth API key. Monthly monitors use the key only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when the connector has none. With neither, they still send events, without thumbnails. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. The file is read each time the key is needed. |
 | `OLMOEARTH_API_TOKEN` | The same key, given directly, for running locally. Ignored when `OLMOEARTH_API_TOKEN_FILE` is set. |
 | `OLMOEARTH_API_TOKEN_ORIGINS` | The OlmoEarth origins the connector's own key may be sent to, comma-separated. Defaults to `https://olmoearth.allenai.org`. An integration's owner sets its base URL, so an integration pointed anywhere else needs a token of its own. |
 | `OLMOEARTH_LAND_CHANGE_URL` | Where the runs are published. Defaults to the CDN above. |

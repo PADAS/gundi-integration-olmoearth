@@ -550,3 +550,53 @@ async def test_no_run_still_delivers_waiting_thumbnails(config, api, store, cdn)
     with pytest.raises(IntegrationConfigurationError, match="No land change run"):
         await monitor.collect()
     monitor.deliver_thumbnails.assert_awaited_once()
+
+
+def test_a_monthly_monitor_without_any_token_still_gets_a_client(monkeypatch):
+    from app.actions.handlers import client_for
+
+    monkeypatch.setattr(settings, "OLMOEARTH_API_TOKEN", None)
+    saved(monkeypatch)
+    integration = integration_at()
+    api = client_for(integration, reads_global_map=True)
+    assert not api.has_token and "authorization" not in api._client.headers
+    # Weekly monitors and project lists still need one.
+    with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
+        client_for(integration)
+
+
+@pytest.mark.asyncio
+async def test_without_a_token_api_calls_are_refused():
+    api = client.OlmoEarthClient(base_url="https://example.test", api_token=None, allow_no_token=True)
+    with pytest.raises(IntegrationConfigurationError, match="No OlmoEarth API token"):
+        await api.search_scenes({})
+    with pytest.raises(IntegrationConfigurationError, match="No API token"):
+        client.OlmoEarthClient(base_url="https://example.test", api_token=None)
+
+
+@pytest.mark.asyncio
+async def test_without_a_token_events_go_out_and_thumbnails_are_skipped(api, store, cdn):
+    api.has_token = False
+    config = PullEventsConfig(
+        area_of_interest=AREA, select_all_types=False, post_change_types=["mining"],
+        include_thumbnails=True,
+    )
+    cdn.detections[RUN] = [detection()]
+    monitor = make_monitor(config, api, store)
+    result = await monitor.collect()
+    assert result["events_sent"] == 1 and result["thumbnails_pending"] == 0
+    assert monitor.state.thumbnails == []
+    api.search_scenes.assert_not_called()
+    logged = monitor_module.log_action_activity.call_args_list[-1].args[2]
+    assert "Satellite attachments skipped for 1 event(s)" in logged
+
+
+def test_an_unreadable_token_file_does_not_run_a_monthly_monitor_without_a_token(
+    token_file, monkeypatch
+):
+    # A monthly monitor runs without a token when there is none anywhere, but a
+    # token file that cannot be read is a fault to report.
+    token_file.unlink()
+    saved(monkeypatch)
+    with pytest.raises(IntegrationConfigurationError, match="could not be read"):
+        handlers.client_for(integration_at(), reads_global_map=True)
