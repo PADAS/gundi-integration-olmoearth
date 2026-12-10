@@ -25,6 +25,18 @@ def thumbnail_area(event):
     return bounds
 
 
+def thumbnail_filename(event: dict, side: str, collected_on: str) -> str:
+    """A name that says what the image shows, as EarthRanger lists attachments:
+    "Before - new building - Sentinel-2 - 30 Jul 2026.png"."""
+    change = event["event_details"].get("change_outcome")
+    day = datetime.fromisoformat(collected_on[:10])
+    parts = [side.capitalize()]
+    if change:
+        parts.append(str(change).replace("_", " "))
+    parts += ["Sentinel-2", f"{day.day} {day:%b %Y}"]
+    return " - ".join(parts) + ".png"
+
+
 async def select_thumbnail(api, event, side, today):
     details = event["event_details"]
     value = details.get("ts_start" if side == "before" else "ts_end")
@@ -55,7 +67,7 @@ async def select_thumbnail(api, event, side, today):
         if shape(props["geometry"]).covers(region):
             date = props["collected_at"][:10]
             return {
-                "filename": f"{side}-{date}-sentinel2.png",
+                "filename": thumbnail_filename(event, side, date),
                 "query": {
                     "collection": COLLECTION, "bbox": bounds, "width": 512,
                     "filters": {"id": {"inc": [scene["id"]]}},

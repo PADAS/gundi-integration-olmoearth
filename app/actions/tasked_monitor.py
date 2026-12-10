@@ -619,11 +619,16 @@ class Monitor:
             if not event_id:
                 missing += 1
                 continue
-            # Keep only what scene selection reads; the full event is already delivered.
+            # Keep only what scene selection and the file name read; the full event is
+            # already delivered.
             details = event["event_details"]
             source = {
                 "geometry": event.get("geometry"),
-                "event_details": {k: details[k] for k in ("ts_start", "ts_end") if k in details},
+                "event_details": {
+                    k: details[k]
+                    for k in ("ts_start", "ts_end", "change_outcome")
+                    if k in details
+                },
             }
             for side in ("before", "after"):
                 self.state.thumbnails.append(

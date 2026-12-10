@@ -2470,13 +2470,19 @@ async def test_thumbnails_are_queued_with_event_acknowledgement(config, api, sto
     await monitor.load()
     job = monitor.state.jobs[0]
     job.include_thumbnails = True
-    event = {"event_details": {"ts_start": "2026-08-01", "ts_end": "2026-09-01"}}
+    event = {"event_details": {
+        "ts_start": "2026-08-01", "ts_end": "2026-09-01", "change_outcome": "mining", "site_id": "s",
+    }}
     monitor.state.outbox = Outbox(job_name=job.name, events=[event], next_offset=1, complete=True)
     monitor.sender.send.return_value = [{"object_id": "created-event"}]
     await monitor.flush_outbox()
     assert store.value["outbox"] is None
     assert [(x["event_id"], x["side"]) for x in store.value["thumbnails"]] == [
         ("created-event", "before"), ("created-event", "after")]
+    # The change type goes with each, for the attachment's name.
+    assert [x["event"]["event_details"] for x in store.value["thumbnails"]] == [
+        {"ts_start": "2026-08-01", "ts_end": "2026-09-01", "change_outcome": "mining"}
+    ] * 2
     await monitor.flush_outbox()
     monitor.sender.send.assert_awaited_once()
 

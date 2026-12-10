@@ -13,7 +13,13 @@ from io import BytesIO
 
 from PIL import Image
 
-from app.olmoearth.imagery import OUTLINE_COLOR, outline_change, select_thumbnail, thumbnail_area
+from app.olmoearth.imagery import (
+    OUTLINE_COLOR,
+    outline_change,
+    select_thumbnail,
+    thumbnail_area,
+    thumbnail_filename,
+)
 from app.actions.tasked_monitor import Monitor
 from app.actions.tasked_state import MonitorState
 from app.olmoearth.ledger import ThumbnailDelivery
@@ -27,8 +33,11 @@ EVENT = {
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("side,date", [("before", "2026-07-31"), ("after", "2026-09-02")])
-async def test_selects_covering_scene_and_pins_render_to_scene(side, date):
+@pytest.mark.parametrize("side,date,name", [
+    ("before", "2026-07-31", "Before - Sentinel-2 - 31 Jul 2026.png"),
+    ("after", "2026-09-02", "After - Sentinel-2 - 2 Sep 2026.png"),
+])
+async def test_selects_covering_scene_and_pins_render_to_scene(side, date, name):
     def scene(id, geom):
         return {"id": id, "properties": {"collected_at": date + "T10:00:00Z", "geometry": mapping(geom)}}
     api = SimpleNamespace(search_scenes=AsyncMock(return_value=[
@@ -37,7 +46,7 @@ async def test_selects_covering_scene_and_pins_render_to_scene(side, date):
     ]))
     selected = await select_thumbnail(api, EVENT, side, NOW)
     assert selected["query"]["filters"] == {"id": {"inc": ["full"]}}
-    assert selected["filename"] == f"{side}-{date}-sentinel2.png"
+    assert selected["filename"] == name
     request = api.search_scenes.call_args.args[0]
     assert request["cloud_cover"]["lte"] == 20
     dates = request["collected_at"]
@@ -163,3 +172,10 @@ async def test_thumbnail_that_cannot_be_outlined_is_attached_as_rendered(mocker)
     await monitor.deliver_thumbnails()
     assert monitor.sender.attach.call_args.args[2] == b"not a png"
     assert not monitor.state.thumbnails
+
+
+def test_thumbnail_names_say_what_they_show():
+    event = {"event_details": {"change_outcome": "new_building"}}
+    assert thumbnail_filename(event, "before", "2026-07-30T10:00:00Z") == (
+        "Before - new building - Sentinel-2 - 30 Jul 2026.png"
+    )
