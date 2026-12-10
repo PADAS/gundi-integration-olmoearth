@@ -255,6 +255,24 @@ async def list_run_ids(http: httpx.AsyncClient, base_url: str) -> list[str]:
             return sorted(set(ids), reverse=True)
 
 
+def _check_manifest(manifest) -> None:
+    """Raise for a manifest that does not say where its counts are, as far as
+    counts_file and read_counts read it."""
+    if not isinstance(manifest, dict):
+        raise TypeError("it is not an object")
+    sizes = manifest.get("sizes", {})
+    for band in manifest.get("bands", []):
+        low, high = band["levels"]
+        if not all(isinstance(value, int) for value in (low, high)):
+            raise TypeError("a band's levels are not numbers")
+        level = band.get("partition_level")
+        if level is not None and not isinstance(level, int):
+            raise TypeError("a band's partition level is not a number")
+        for name in band["files"]:
+            if not isinstance(sizes[name], int):
+                raise TypeError(f"the size of {name} is not a number")
+
+
 async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Optional[LandChangeRun]:
     """The run in folder ``run_id``, or None while its counts are not published."""
     response = await _get(http, f"{base_url}/{run_id}/{MANIFEST}")
@@ -263,6 +281,7 @@ async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Option
     _raise_for_status(response, f"land change run {run_id}")
     try:
         manifest = response.json()
+        _check_manifest(manifest)
         run_date = date.fromisoformat(manifest["run_date"])
     except (ValueError, KeyError, TypeError) as exc:
         raise IntegrationBadResponseError(
@@ -396,11 +415,17 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
             file_cells.sort()
             level = tile_level(file_cells[0])
             raw = _RangeFile(http, run.counts_url(base_url, name), run.manifest["sizes"][name])
-            parquet = pq.ParquetFile(io.BufferedReader(raw, buffer_size=1 << 20))
-            groups = _wanted_row_groups(parquet.metadata, level, file_cells)
-            if not groups:
-                continue
-            table = parquet.read_row_groups(groups, columns=_COLUMNS)
+            try:
+                parquet = pq.ParquetFile(io.BufferedReader(raw, buffer_size=1 << 20))
+                groups = _wanted_row_groups(parquet.metadata, level, file_cells)
+                if not groups:
+                    continue
+                table = parquet.read_row_groups(groups, columns=_COLUMNS)
+            except (pa.ArrowException, KeyError) as exc:
+                raise IntegrationBadResponseError(
+                    f"Land change run {run.id} has counts that cannot be read "
+                    f"({name}: {type(exc).__name__})."
+                ) from exc
             keep = pc.and_(
                 pc.equal(table["level"], level),
                 pc.is_in(table["cell_id"], value_set=pa.array(file_cells, pa.uint64())),
@@ -423,6 +448,14 @@ def wanted_change_types(selected_types: Iterable[str]) -> Optional[set[str]]:
 def tile_site(x: int, y: int, level: int = DETECTION_LEVEL) -> str:
     """A tile as a site ID (Detection.sites)."""
     return f"tile:{level}-{x}-{y}"
+
+
+def site_at(lng: float, lat: float, level: int = DETECTION_LEVEL) -> str:
+    """The site ID of the tile holding a point."""
+    last = (1 << level) - 1
+    x = min(last, max(0, math.floor(_x_of(lng, level))))
+    y = min(last, max(0, math.floor(_y_of(lat, level))))
+    return tile_site(x, y, level)
 
 
 def _what_was_lost(rows: list[dict]) -> list[str]:

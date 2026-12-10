@@ -327,3 +327,35 @@ async def test_no_readable_run_is_a_bad_response(bucket):
     bucket.add_run("20261201", grid="s2")
     with pytest.raises(IntegrationBadResponseError, match="grid"):
         await lc.find_run(BASE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", [
+    lambda manifest: manifest.pop("sizes"),
+    lambda manifest: manifest["bands"][0].pop("levels"),
+    lambda manifest: manifest["bands"][0].pop("files"),
+    lambda manifest: manifest["bands"][0].update(partition_level="seven"),
+])
+async def test_a_run_whose_manifest_does_not_place_its_counts_is_passed_over(bucket, damage):
+    bucket.add_run("20261201")
+    bucket.add_run("20270101", [row(tile())])
+    name = "20270101/lcc_counts_v1/manifest.json"
+    manifest = json.loads(bucket.files[name])
+    damage(manifest)
+    bucket.files[name] = json.dumps(manifest).encode()
+    assert (await lc.find_run(BASE)).id == "20261201"
+
+
+@pytest.mark.asyncio
+async def test_counts_that_are_not_parquet_are_a_bad_response(bucket):
+    bucket.add_run("20261201", [row(tile())])
+    run = await lc.find_run(BASE)
+    (name,) = run.manifest["files"]
+    bucket.files[f"20261201/lcc_counts_v1/{name}"] = b"x" * run.manifest["sizes"][name]
+    with pytest.raises(IntegrationBadResponseError, match="counts that cannot be read"):
+        await lc.read_detections(BASE, run, area_over((0, 0)), ["mining"])
+
+
+def test_the_site_at_a_point_is_its_tile():
+    west, south, east, north = lc.xy_bounds(X, Y, LEVEL)
+    assert lc.site_at((west + east) / 2, (south + north) / 2) == f"tile:{LEVEL}-{X}-{Y}"

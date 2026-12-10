@@ -124,6 +124,23 @@ def geohash(lat: float, lon: float, precision: int) -> str:
     return "".join(out)
 
 
+def geohash_centre(cell: str) -> tuple[float, float]:
+    """The latitude and longitude at the middle of a geohash cell."""
+    lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
+    even = True
+    for character in cell:
+        index = _GEOHASH_ALPHABET.index(character)
+        for bit in (16, 8, 4, 2, 1):
+            span = lon_range if even else lat_range
+            middle = (span[0] + span[1]) / 2
+            if index & bit:
+                span[0] = middle
+            else:
+                span[1] = middle
+            even = not even
+    return (lat_range[0] + lat_range[1]) / 2, (lon_range[0] + lon_range[1]) / 2
+
+
 # The Land Change page's default minimum confidence, in percent. A change below it is
 # hidden there, and the page's ``at`` selects only a change it shows.
 LAND_CHANGE_DEFAULT_CONFIDENCE = 50

@@ -13,9 +13,10 @@ from typing import Iterable, Optional
 
 from app import settings
 from app.olmoearth import land_change
-from app.olmoearth.change_events import EventContext
+from app.olmoearth.change_events import SITE_PRECISION, EventContext, event_alert_key, geohash_centre
 from app.olmoearth.detection import Detection
-from app.services.errors import IntegrationConfigurationError
+from app.olmoearth.ledger import AlertRecord, alert_key
+from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
 
 from . import tasked_monitor
 from .tasked_monitor import Monitor
@@ -30,6 +31,42 @@ GLOBAL_MODEL = "olmoearth-global-land-change"
 # monitor it took over (_take_over_tasked_state) keep their prediction names.
 RUN_JOB_PREFIX = "land-change:"
 MOVED_ERROR = "Stopped when this monitor moved to OlmoEarth's global land change map."
+
+
+# How a run that will not become readable answers: its folder or a counts file is
+# gone. Any other status may pass, so the read is tried again.
+RUN_GONE_STATUSES = (None, 403, 404)
+_POSITION_SITE = f"gh{SITE_PRECISION}"
+
+
+def keyed_by_tile(alerts: dict[str, AlertRecord], keep: set[str]) -> dict[str, AlertRecord]:
+    """A tasked monitor's alerts, keyed as the global map's detections are.
+
+    A tasked alert is keyed by its polygon's position (a geohash cell) and the tasked
+    model's change name; a global detection by its tiles and the map's name. Each
+    alert moves to the tile holding its cell and to the map's name for its change,
+    so the map's detection of the change there updates the event the tasked monitor
+    sent. Where two alerts land on one tile, the earlier event that can be updated
+    stays. ``keep`` names alerts to leave as they are.
+    """
+    moved: dict[str, AlertRecord] = {}
+    by_age = sorted(
+        alerts.items(), key=lambda item: (item[1].gundi_event_id is None, item[1].first_sent_at)
+    )
+    for key, record in by_age:
+        scheme, _, rest = key.partition(":")
+        cell, _, change_type = rest.partition(":")
+        new_key = key
+        if key not in keep and scheme == _POSITION_SITE and len(cell) == SITE_PRECISION:
+            try:
+                lat, lon = geohash_centre(cell)
+            except ValueError:
+                pass
+            else:
+                wanted = land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type)
+                new_key = alert_key(land_change.site_at(lon, lat), wanted)
+        moved.setdefault(new_key, record)
+    return moved
 
 
 def run_jobs(state: MonitorState) -> list[Job]:
@@ -67,21 +104,27 @@ class GlobalMonitor(Monitor):
     async def _take_over_tasked_state(self, identity: dict) -> None:
         """Carry on from a monthly monitor saved when it submitted its own predictions.
 
-        Its alerted changes stay, so a change it already sent updates that event
-        instead of creating a second one; so do a page waiting to be delivered and
-        queued thumbnails. A prediction it was waiting for or reading is stopped:
-        nothing collects it any more.
+        Its alerted changes stay, keyed to the map's tiles and change names
+        (keyed_by_tile), so the map's detection of a change it already sent updates
+        that event instead of creating a second one; so do a page waiting to be
+        delivered and queued thumbnails. A prediction it was waiting for or reading
+        is stopped: nothing collects it any more.
         """
         stopped = [job for job in self.state.jobs if job.status in ACTIVE_JOB_STATUSES]
         for job in stopped:
             job.status, job.error = JobStatus.FAILED, MOVED_ERROR
+        # A page still to be delivered finds its alerts by the keys it was built with.
+        waiting = self.state.outbox.events if self.state.outbox else []
+        self.state.alerts = keyed_by_tile(
+            self.state.alerts, {event_alert_key(event) for event in waiting}
+        )
         self.state.identity = identity
         await self.save()
         message = (
             "This monthly monitor now reads OlmoEarth's global land change map instead of "
             "submitting predictions. Its events, deliveries waiting to be sent and "
-            "thumbnails are kept, and changes it already sent are updated rather than "
-            "sent again."
+            "thumbnails are kept. A change it already sent is updated, not sent again, "
+            "where the map finds the same kind of change in the same place."
         )
         if stopped:
             message += " No longer collected: prediction(s) " + ", ".join(
@@ -166,7 +209,19 @@ class GlobalMonitor(Monitor):
         return self._detections[job.result_id]
 
     async def _read_page(self, job: Job) -> Optional[tuple[Iterable[Detection], int, bool]]:
-        detections = await self._run_detections(job)
+        try:
+            detections = await self._run_detections(job)
+        except (IntegrationConfigurationError, IntegrationBadResponseError) as exc:
+            if (
+                isinstance(exc, IntegrationBadResponseError)
+                and exc.status_code not in RUN_GONE_STATUSES
+            ):
+                raise
+            # The run was withdrawn or cannot be read, or the job's area is too
+            # large. Stopped, so the next run is read: while a job is active no
+            # other starts, and every run looks back over the same years.
+            await self._stop_job(job, JobStatus.FAILED, exc.message)
+            return None
         page = detections[job.offset : job.offset + tasked_monitor.FEATURE_PAGE_SIZE]
         return page, len(page), job.offset + len(page) >= len(detections)
 

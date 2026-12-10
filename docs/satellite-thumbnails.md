@@ -13,8 +13,8 @@ eligible. A roughly 1 km minimum extent provides context. No eligible scene mean
 that side is skipped with an activity-log warning. Scene-level cloud cover does not
 guarantee clear pixels at the event.
 
-Images are named `before-YYYY-MM-DD-sentinel2.png` and
-`after-YYYY-MM-DD-sentinel2.png` using acquisition dates. These are contextual
+Images are named for their side, the change and the acquisition date, as in
+`Before - new building - Sentinel-2 - 30 Jul 2026.png`. These are contextual
 observations, not a claim that they were the model's exact input images.
 
 Each image has the change's polygon drawn on it as a thin yellow outline, with no fill,

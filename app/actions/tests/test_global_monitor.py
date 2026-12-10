@@ -283,24 +283,28 @@ def tasked_state(**extra):
 
 @pytest.mark.asyncio
 async def test_a_tasked_monthly_monitor_is_taken_over(config, api, store, cdn):
-    from app.olmoearth.change_events import build_event, event_alert_key
+    from dataclasses import replace
 
-    # The change a tasked prediction already sent, which the global map finds again.
-    found = detection()
-    key = event_alert_key(build_event(found, make_monitor(config, api, store)._event_context(
-        SimpleNamespace(prediction_id="p-old", result_id="r-old", model_id="m",
-                        reference_time="x", viewer_config_id=None)
-    )))
+    from app.olmoearth.change_events import geohash
+
+    # The change a tasked prediction already sent, keyed by its position and the
+    # tasked model's name for it. The global map finds it again, under its own name,
+    # in the tile there and the next one.
+    lon, lat = 10.505, 10.405
+    key = f"gh7:{geohash(lat, lon, 7)}:mining"
+    here = land_change.site_at(lon, lat)
     store.value = tasked_state(alerts={key: {
         "first_sent_at": NOW.isoformat(), "last_run_id": "p-old",
         "gundi_event_id": "er-1", "external_event_id": "x-1",
     }})
+    found = replace(detection(), sites=("tile:16-1-1", here))
     cdn.detections[RUN] = [found]
     monitor = make_monitor(config, api, store)
     result = await monitor.collect()
     # Updated, not sent again.
     assert result["events_sent"] == 0 and result["events_updated"] == 1
     assert monitor.sender.update.call_args.args[0] == "er-1"
+    assert list(monitor.state.alerts) == [f"{here}:new_mining_or_quarry"]
     jobs = {job.name: job for job in monitor.state.jobs}
     assert jobs["live"].status == "failed" and "global land change map" in jobs["live"].error
     assert jobs[f"land-change:{RUN}"].status == "complete"
@@ -636,3 +640,93 @@ def test_an_unreadable_token_file_does_not_run_a_monthly_monitor_without_a_token
     saved(monkeypatch)
     with pytest.raises(IntegrationConfigurationError, match="could not be read"):
         handlers.client_for(integration_at(), reads_global_map=True)
+
+
+def test_tasked_alerts_move_to_their_tiles():
+    from app.actions.global_monitor import keyed_by_tile
+    from app.olmoearth.change_events import geohash
+    from app.olmoearth.ledger import AlertRecord
+
+    def alert(event_id, days=0):
+        return AlertRecord(
+            first_sent_at=NOW + dt.timedelta(days=days), last_run_id="p", gundi_event_id=event_id
+        )
+
+    cell = geohash(10.405, 10.505, 7)
+    tile = land_change.site_at(10.505, 10.405)
+    alerts = {
+        f"gh7:{cell}:new_road": alert("er-road", days=1),
+        f"gh7:{cell}:mining": alert("er-kept"),
+        "gh7:not-one:mining": alert("er-odd"),
+        f"{tile}:new_road": alert(None),
+    }
+    moved = keyed_by_tile(alerts, keep={f"gh7:{cell}:mining"})
+    assert {key: record.gundi_event_id for key, record in moved.items()} == {
+        # Of two alerts on one tile, the one whose event can be updated stays.
+        f"{tile}:new_road": "er-road",
+        # Named by a page still to be delivered, and one that is not a position.
+        f"gh7:{cell}:mining": "er-kept",
+        "gh7:not-one:mining": "er-odd",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [
+    IntegrationConfigurationError("Land change run 20261201 has no published counts."),
+    IntegrationBadResponseError("Land change run 20261201 has a manifest that cannot be read."),
+    IntegrationBadResponseError("Could not read a counts file (404).", status_code=404),
+])
+async def test_a_run_that_can_no_longer_be_read_is_stopped(config, api, store, cdn, monkeypatch, error):
+    cdn.detections[RUN] = [detection("a"), detection("b", x=10.7), detection("c", x=10.9)]
+    await make_monitor(config, api, store).collect()
+
+    async def gone(base_url, run, *args):
+        raise error
+
+    monkeypatch.setattr(land_change, "read_detections", gone)
+    monitor = make_monitor(config, api, store)
+    result = await monitor.collect()
+    assert result["job"]["status"] == "failed"
+    assert result["job"]["error"] == error.message
+    # The next run is read, now that no job is active.
+    cdn.newest = NEXT_RUN
+    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
+    await make_monitor(config, api, store).collect()
+    assert [job.result_id for job in store_jobs(store)] == [RUN, NEXT_RUN]
+
+
+@pytest.mark.asyncio
+async def test_a_run_the_cdn_fails_to_serve_is_tried_again(config, api, store, cdn, monkeypatch):
+    async def failing(base_url, run, *args):
+        raise IntegrationBadResponseError("Could not read a counts file (503).", status_code=503)
+
+    monkeypatch.setattr(land_change, "read_detections", failing)
+    monitor = make_monitor(config, api, store)
+    with pytest.raises(IntegrationBadResponseError, match="503"):
+        await monitor.collect()
+    assert monitor.state.jobs[0].status == "collecting"
+
+
+def store_jobs(store):
+    from app.actions.tasked_state import MonitorState
+
+    return MonitorState.parse_obj(store.value).jobs
+
+
+@pytest.mark.parametrize("base_url", ["https://olmoearth.allenai.org:abc", "https://[::1"])
+def test_a_malformed_base_url_gets_no_deployment_token(deployment, base_url):
+    assert handlers.deployment_token(base_url) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token, shown", [(None, False), ("own", True)])
+async def test_authenticate_counts_predictions_only_for_the_integrations_own_token(
+    deployment, monkeypatch, token, shown
+):
+    api = AsyncMock()
+    api.__aenter__.return_value = api
+    api.verify_token.return_value = 7
+    monkeypatch.setattr(handlers, "client_for", lambda *args, **kwargs: api)
+    result = await handlers.action_auth(integration_at(), AuthenticateConfig(api_token=token))
+    assert result["valid_credentials"] is True
+    assert ("predictions_visible" in result) is shown
