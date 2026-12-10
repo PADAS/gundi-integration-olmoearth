@@ -36,7 +36,7 @@ repository):
 
 | Setting | What it is |
 | --- | --- |
-| `OLMOEARTH_API_TOKEN` | The connector's own OlmoEarth API key. Monthly monitors use it only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when it is unset. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. |
+| `OLMOEARTH_API_TOKEN` | The connector's own OlmoEarth API key. Monthly monitors use it only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when it is unset. With neither, they still send events, without thumbnails. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. |
 | `OLMOEARTH_API_TOKEN_ORIGINS` | The OlmoEarth origins `OLMOEARTH_API_TOKEN` may be sent to, comma-separated. Defaults to `https://olmoearth.allenai.org`. An integration's owner sets its base URL, so an integration pointed anywhere else needs a token of its own. |
 | `OLMOEARTH_LAND_CHANGE_URL` | Where the runs are published. Defaults to the CDN above. |
 | `OLMOEARTH_LAND_CHANGE_RUN` | Optional. A run (`YYYYMMDD`) to read instead of the newest, to hold monitors on one run or roll back. Unset, monitors follow the newest run. |

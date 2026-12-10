@@ -613,6 +613,16 @@ class Monitor:
 
     async def _queue_thumbnails(self, events: list[dict], acknowledgements: list[dict]) -> None:
         """Queue a before and an after attachment for each event Gundi gave an ID."""
+        if not getattr(self.api, "has_token", True):
+            # Finding and rendering scenes needs an OlmoEarth token; a monthly monitor
+            # can run without one.
+            await log_action_activity(
+                self.integration_id, COLLECT_ACTION,
+                f"Satellite attachments skipped for {len(events)} event(s): no OlmoEarth "
+                "API token is set for this integration or the connector.",
+                level=LogLevel.WARNING,
+            )
+            return
         missing = 0
         for event, ack in zip(events, acknowledgements):
             event_id = acknowledged_id(ack)

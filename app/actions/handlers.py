@@ -108,9 +108,16 @@ def api_token(integration, auth_config=None, reads_global_map=False) -> str:
 
 
 def client_for(integration, auth_config=None, reads_global_map=False) -> client.OlmoEarthClient:
+    try:
+        token = api_token(integration, auth_config, reads_global_map)
+    except IntegrationConfigurationError:
+        # A monthly monitor reads the public land change map without a token; only
+        # its thumbnails need one, and they are skipped (Monitor._queue_thumbnails).
+        if not reads_global_map:
+            raise
+        token = None
     return client.OlmoEarthClient(
-        base_url=integration.base_url,
-        api_token=api_token(integration, auth_config, reads_global_map),
+        base_url=integration.base_url, api_token=token, allow_no_token=reads_global_map
     )
 
 
