@@ -763,6 +763,36 @@ async def test_an_unreadable_run_still_sends_waiting_thumbnails(config, api, sto
     monitor.deliver_thumbnails.assert_awaited_once()
 
 
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+@pytest.mark.asyncio
+async def test_a_failing_service_is_reported_before_thumbnails_are_tried(
+    config, api, store, cdn, monkeypatch, status
+):
+    await start_reading(config, api, store, cdn)
+    error = IntegrationBadResponseError(f"Could not read a counts file ({status}).", status_code=status)
+    monkeypatch.setattr(land_change, "read_detections", unreadable(error))
+    monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(return_value=0)
+    with pytest.raises(IntegrationBadResponseError, match=str(status)):
+        await monitor.collect()
+    monitor.deliver_thumbnails.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status", [401, 429, 503])
+@pytest.mark.asyncio
+async def test_a_job_that_cannot_start_on_a_failing_service_skips_thumbnails(
+    config, api, store, cdn, monkeypatch, status
+):
+    monitor = make_monitor(config, api, store)
+    monitor._start_next_job = AsyncMock(
+        side_effect=IntegrationBadResponseError(f"No runs ({status}).", status_code=status)
+    )
+    monitor.deliver_thumbnails = AsyncMock(return_value=0)
+    with pytest.raises(IntegrationBadResponseError, match=str(status)):
+        await monitor.collect()
+    monitor.deliver_thumbnails.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_a_run_the_cdn_fails_to_serve_is_tried_again(config, api, store, cdn, monkeypatch):
     async def failing(base_url, run, *args):

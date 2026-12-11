@@ -243,6 +243,20 @@ def event_context(
     )
 
 
+
+def _service_is_failing(exc: Exception) -> bool:
+    """Whether the error says the service is failing, not one result.
+
+    Thumbnails may come from the same service, and trying them now would only
+    use up their attempts: a rejected token (401, 403), a rate limit (429), a
+    server error or no answer at all.
+    """
+    if isinstance(exc, IntegrationConnectionError):
+        return True
+    status = source_status_code(exc) or 0
+    return status in (401, 403, 429) or status >= 500
+
+
 class Monitor:
     def __init__(
         self,
@@ -1156,6 +1170,8 @@ class Monitor:
         ) as exc:
             # Raised once the run has done what it can: a job already started is
             # still read, and thumbnails of events already sent still go out.
+            if _service_is_failing(exc):
+                raise
             unstarted = exc
         pages = 0
         # submit() never starts a prediction while another is active, so there is
@@ -1173,9 +1189,7 @@ class Monitor:
         ) as exc:
             # A result that could not be read, like a job that could not start, is
             # raised after the thumbnails of events already sent have gone out.
-            # Unless the service is failing: thumbnails may come from the same one,
-            # and trying them now would only use up their attempts.
-            if isinstance(exc, IntegrationConnectionError) or (exc.status_code or 0) >= 500:
+            if _service_is_failing(exc):
                 raise
             unstarted = unstarted or exc
         try:
