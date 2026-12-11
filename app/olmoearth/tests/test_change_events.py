@@ -223,10 +223,15 @@ def test_a_change_alerted_by_its_position_keeps_its_event():
     assert events == [] and len(updates) == 1 and list(alerts) == [key]
 
 
-def test_a_geohash_cells_centre_is_inside_it():
-    from app.olmoearth.change_events import geohash, geohash_centre
+def test_a_geohash_cells_bounds_hold_its_points():
+    from app.olmoearth.change_events import geohash, geohash_bounds
 
-    cell = geohash(-1.2345, 36.789, 7)
-    lat, lon = geohash_centre(cell)
-    assert geohash(lat, lon, 7) == cell
-    assert abs(lat + 1.2345) < 0.002 and abs(lon - 36.789) < 0.002
+    lat, lon = -1.2345, 36.789
+    cell = geohash(lat, lon, 7)
+    west, south, east, north = geohash_bounds(cell)
+    assert west <= lon < east and south <= lat < north
+    # About 150 m across, and the cell of its own middle.
+    assert 0.001 < east - west < 0.002 and 0.001 < north - south < 0.002
+    assert geohash((south + north) / 2, (west + east) / 2, 7) == cell
+    with pytest.raises(ValueError):
+        geohash_bounds("not-one")

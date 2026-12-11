@@ -9,11 +9,12 @@ the tasked monitor's own code.
 """
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Iterable, Optional
 
 from app import settings
 from app.olmoearth import land_change
-from app.olmoearth.change_events import SITE_PRECISION, EventContext, event_alert_key, geohash_centre
+from app.olmoearth.change_events import SITE_PRECISION, EventContext, geohash_bounds
 from app.olmoearth.detection import Detection
 from app.olmoearth.ledger import AlertRecord, alert_key
 from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
@@ -36,36 +37,59 @@ MOVED_ERROR = "Stopped when this monitor moved to OlmoEarth's global land change
 # How a run that will not become readable answers: its folder or a counts file is
 # gone. Any other status may pass, so the read is tried again.
 RUN_GONE_STATUSES = (None, 403, 404)
+# Collect runs in a row that find a job's run gone before the job is stopped: a day
+# of scheduled runs, so a CDN fault, a manifest being republished or a deployment's
+# mistake does not cost every monitor the run.
+RUN_READ_ATTEMPTS = 6
 _POSITION_SITE = f"gh{SITE_PRECISION}"
 
 
-def keyed_by_tile(alerts: dict[str, AlertRecord], keep: set[str]) -> dict[str, AlertRecord]:
-    """A tasked monitor's alerts, keyed as the global map's detections are.
+def _position_cell(key: str) -> Optional[tuple[tuple[float, float, float, float], str]]:
+    """The cell and change type of an alert keyed by position, or None for another."""
+    scheme, _, rest = key.partition(":")
+    cell, _, change_type = rest.partition(":")
+    if scheme != _POSITION_SITE or len(cell) != SITE_PRECISION or not change_type:
+        return None
+    try:
+        return geohash_bounds(cell), change_type
+    except ValueError:
+        return None
 
-    A tasked alert is keyed by its polygon's position (a geohash cell) and the tasked
-    model's change name; a global detection by its tiles and the map's name. Each
-    alert moves to the tile holding its cell and to the map's name for its change,
-    so the map's detection of the change there updates the event the tasked monitor
-    sent. Where two alerts land on one tile, the earlier event that can be updated
-    stays. ``keep`` names alerts to leave as they are.
+
+def _sent_at(record: AlertRecord) -> datetime:
+    # Records from the oldest saved states may carry a time without a zone.
+    at = record.first_sent_at
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def keyed_by_tile(alerts: dict[str, AlertRecord]) -> dict[str, AlertRecord]:
+    """Alerts keyed by position, keyed as the global map's detections are.
+
+    A tasked monitor's alert is keyed by its polygon's position (a geohash cell) and
+    the tasked model's change name; a global detection by its tiles and the map's
+    name. Each such alert moves to the map's name for its change and to the tile its
+    cell is in, so the map's detection of the change there updates the event the
+    tasked monitor sent. A cell on a tile edge is in up to four tiles, and the alert
+    is kept under each, since the change may be in any of them. Where two alerts
+    land on one tile, the earlier event that can be updated stays.
     """
     moved: dict[str, AlertRecord] = {}
     by_age = sorted(
-        alerts.items(), key=lambda item: (item[1].gundi_event_id is None, item[1].first_sent_at)
+        alerts.items(), key=lambda item: (item[1].gundi_event_id is None, _sent_at(item[1]))
     )
     for key, record in by_age:
-        scheme, _, rest = key.partition(":")
-        cell, _, change_type = rest.partition(":")
-        new_key = key
-        if key not in keep and scheme == _POSITION_SITE and len(cell) == SITE_PRECISION:
-            try:
-                lat, lon = geohash_centre(cell)
-            except ValueError:
-                pass
-            else:
-                wanted = land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type)
-                new_key = alert_key(land_change.site_at(lon, lat), wanted)
-        moved.setdefault(new_key, record)
+        position = _position_cell(key)
+        if position is None:
+            moved.setdefault(key, record)
+            continue
+        (west, south, east, north), change_type = position
+        wanted = land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type)
+        # Just inside the cell: an edge it shares with a tile is not in the next tile.
+        inset = 1e-9
+        west, south, east, north = west + inset, south + inset, east - inset, north - inset
+        corners = ((west, south), (west, north), (east, south), (east, north))
+        for site in sorted({land_change.site_at(lon, lat) for lon, lat in corners}):
+            moved.setdefault(alert_key(site, wanted), record.copy(deep=True))
     return moved
 
 
@@ -104,20 +128,15 @@ class GlobalMonitor(Monitor):
     async def _take_over_tasked_state(self, identity: dict) -> None:
         """Carry on from a monthly monitor saved when it submitted its own predictions.
 
-        Its alerted changes stay, keyed to the map's tiles and change names
-        (keyed_by_tile), so the map's detection of a change it already sent updates
-        that event instead of creating a second one; so do a page waiting to be
-        delivered and queued thumbnails. A prediction it was waiting for or reading
-        is stopped: nothing collects it any more.
+        Its alerted changes stay, and are keyed to the map's tiles and change names
+        once any page waiting to be delivered has gone out (flush_outbox), so the
+        map's detection of a change it already sent updates that event instead of
+        creating a second one; queued thumbnails stay too. A prediction it was
+        waiting for or reading is stopped: nothing collects it any more.
         """
         stopped = [job for job in self.state.jobs if job.status in ACTIVE_JOB_STATUSES]
         for job in stopped:
             job.status, job.error = JobStatus.FAILED, MOVED_ERROR
-        # A page still to be delivered finds its alerts by the keys it was built with.
-        waiting = self.state.outbox.events if self.state.outbox else []
-        self.state.alerts = keyed_by_tile(
-            self.state.alerts, {event_alert_key(event) for event in waiting}
-        )
         self.state.identity = identity
         await self.save()
         message = (
@@ -131,6 +150,19 @@ class GlobalMonitor(Monitor):
                 job.prediction_id for job in stopped
             ) + "."
         await self._warn(message)
+
+    async def flush_outbox(self) -> list[dict]:
+        created = await super().flush_outbox()
+        # Alerts a tasked monitor keyed by position move to the map's tiles. Only
+        # with no page waiting: a page finds its alerts by the keys it was built
+        # with, and its new events get their Gundi IDs as it is delivered.
+        if any(_position_cell(key) for key in self.state.alerts):
+            self.state.alerts = keyed_by_tile(self.state.alerts)
+            await self.save()
+        return created
+
+    def _job_label(self, job: Job) -> str:
+        return f"Land change run {job.result_id}"
 
     async def submit(self) -> dict:
         # Nothing to submit: OlmoEarth publishes the global map itself. Quiet, like
@@ -218,10 +250,17 @@ class GlobalMonitor(Monitor):
             ):
                 raise
             # The run was withdrawn or cannot be read, or the job's area is too
-            # large. Stopped, so the next run is read: while a job is active no
-            # other starts, and every run looks back over the same years.
+            # large. It may yet be put right, so the job is stopped only once that
+            # has lasted RUN_READ_ATTEMPTS runs. Stopped, so the next run is read:
+            # while a job is active no other starts, and every run looks back over
+            # the same years.
+            job.read_failures += 1
+            if job.read_failures < RUN_READ_ATTEMPTS:
+                await self.save()
+                raise
             await self._stop_job(job, JobStatus.FAILED, exc.message)
             return None
+        job.read_failures = 0
         page = detections[job.offset : job.offset + tasked_monitor.FEATURE_PAGE_SIZE]
         return page, len(page), job.offset + len(page) >= len(detections)
 

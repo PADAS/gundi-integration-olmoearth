@@ -96,6 +96,8 @@ def detection(fid="a", change_type="new_mining_or_quarry", start="2026-08-01",
         },
         change_type=change_type,
         changed_on=dt.date.fromisoformat(start),
+        # Its tile, as every detection read from the counts names.
+        sites=(land_change.site_at(x + 0.005, 10.405),),
         properties={
             "post_change": change_type,
             "pre_change": list(pre_change),
@@ -647,36 +649,84 @@ def test_tasked_alerts_move_to_their_tiles():
     from app.olmoearth.change_events import geohash
     from app.olmoearth.ledger import AlertRecord
 
-    def alert(event_id, days=0):
-        return AlertRecord(
-            first_sent_at=NOW + dt.timedelta(days=days), last_run_id="p", gundi_event_id=event_id
-        )
+    def alert(event_id, sent=NOW):
+        return AlertRecord(first_sent_at=sent, last_run_id="p", gundi_event_id=event_id)
 
     cell = geohash(10.405, 10.505, 7)
     tile = land_change.site_at(10.505, 10.405)
     alerts = {
-        f"gh7:{cell}:new_road": alert("er-road", days=1),
-        f"gh7:{cell}:mining": alert("er-kept"),
+        f"gh7:{cell}:new_road": alert("er-road", NOW + dt.timedelta(days=1)),
+        f"gh7:{cell}:mining": alert("er-mine"),
         "gh7:not-one:mining": alert("er-odd"),
-        f"{tile}:new_road": alert(None),
+        # Saved without a zone by the oldest states; sorted beside the others.
+        f"{tile}:new_road": alert(None, dt.datetime(2026, 1, 1)),
     }
-    moved = keyed_by_tile(alerts, keep={f"gh7:{cell}:mining"})
+    moved = keyed_by_tile(alerts)
     assert {key: record.gundi_event_id for key, record in moved.items()} == {
         # Of two alerts on one tile, the one whose event can be updated stays.
         f"{tile}:new_road": "er-road",
-        # Named by a page still to be delivered, and one that is not a position.
-        f"gh7:{cell}:mining": "er-kept",
+        # Under the map's name for the change.
+        f"{tile}:new_mining_or_quarry": "er-mine",
+        # Not a position: left as it is.
         "gh7:not-one:mining": "er-odd",
     }
+    assert keyed_by_tile(moved) == moved
+
+
+def test_an_alert_on_a_tile_edge_is_kept_under_both_tiles():
+    from app.actions.global_monitor import keyed_by_tile
+    from app.olmoearth.change_events import geohash
+    from app.olmoearth.ledger import AlertRecord
+
+    x, y = 34900, 30900
+    west, _, east, north = land_change.xy_bounds(x, y, land_change.DETECTION_LEVEL)
+    # Cells line up with tiles east to west, but not north to south.
+    cell = geohash(north, (west + east) / 2, 7)
+    record = AlertRecord(first_sent_at=NOW, last_run_id="p", gundi_event_id="er-1")
+    moved = keyed_by_tile({f"gh7:{cell}:new_road": record})
+    assert sorted(moved) == [f"tile:16-{x}-{y - 1}:new_road", f"tile:16-{x}-{y}:new_road"]
+    on_the_east_edge = geohash((north + land_change.xy_bounds(x, y, 16)[1]) / 2, east - 1e-6, 7)
+    assert len(keyed_by_tile({f"gh7:{on_the_east_edge}:new_road": record})) == 1
+    assert {r.gundi_event_id for r in moved.values()} == {"er-1"}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [
+async def test_a_page_waiting_at_takeover_is_keyed_by_tile_once_delivered(config, api, store, cdn):
+    from app.olmoearth.change_events import geohash
+    from app.olmoearth.ledger import Outbox
+
+    lon, lat = 10.505, 10.405
+    site = f"gh7:{geohash(lat, lon, 7)}"
+    waiting = {"event_details": {
+        "site_id": site, "change_outcome": "mining", "external_event_id": "x-1",
+    }}
+    store.value = tasked_state(
+        alerts={f"{site}:mining": {
+            "first_sent_at": NOW.isoformat(), "last_run_id": "p-live", "external_event_id": "x-1",
+        }},
+        outbox=Outbox(job_name="live", events=[waiting], next_offset=1, complete=True),
+    )
+    # The map finds the same change; its event is the one the page created.
+    cdn.detections[RUN] = [detection()]
+    monitor = make_monitor(config, api, store)
+    result = await monitor.collect()
+    assert monitor.sender.send.call_count == 1 and result["events_updated"] == 1
+    assert monitor.sender.update.call_args.args[0] == "gundi-0"
+    assert list(monitor.state.alerts) == [f"{land_change.site_at(lon, lat)}:new_mining_or_quarry"]
+
+
+GONE = [
     IntegrationConfigurationError("Land change run 20261201 has no published counts."),
     IntegrationBadResponseError("Land change run 20261201 has a manifest that cannot be read."),
     IntegrationBadResponseError("Could not read a counts file (404).", status_code=404),
-])
-async def test_a_run_that_can_no_longer_be_read_is_stopped(config, api, store, cdn, monkeypatch, error):
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", GONE)
+async def test_a_run_that_stays_unreadable_is_stopped(config, api, store, cdn, monkeypatch, error):
+    from app.actions.global_monitor import RUN_READ_ATTEMPTS
+
     cdn.detections[RUN] = [detection("a"), detection("b", x=10.7), detection("c", x=10.9)]
     await make_monitor(config, api, store).collect()
 
@@ -684,15 +734,40 @@ async def test_a_run_that_can_no_longer_be_read_is_stopped(config, api, store, c
         raise error
 
     monkeypatch.setattr(land_change, "read_detections", gone)
+    # It may be put right, so the first runs only report it.
+    for attempt in range(1, RUN_READ_ATTEMPTS):
+        with pytest.raises(type(error)):
+            await make_monitor(config, api, store).collect()
+        (job,) = store_jobs(store)
+        assert job.status == "collecting" and job.read_failures == attempt
     monitor = make_monitor(config, api, store)
     result = await monitor.collect()
-    assert result["job"]["status"] == "failed"
-    assert result["job"]["error"] == error.message
+    assert result["job"]["status"] == "failed" and result["job"]["error"] == error.message
+    logged = monitor_module.log_action_activity.call_args_list[-1].args[2]
+    assert logged.startswith(f"Land change run {RUN} stopped (failed)")
     # The next run is read, now that no job is active.
     cdn.newest = NEXT_RUN
     monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
     await make_monitor(config, api, store).collect()
     assert [job.result_id for job in store_jobs(store)] == [RUN, NEXT_RUN]
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_becomes_readable_again_is_read_on(config, api, store, cdn, monkeypatch):
+    cdn.detections[RUN] = [detection("a"), detection("b", x=10.7), detection("c", x=10.9)]
+    await make_monitor(config, api, store).collect()
+
+    async def gone(base_url, run, *args):
+        raise GONE[0]
+
+    monkeypatch.setattr(land_change, "read_detections", gone)
+    with pytest.raises(IntegrationConfigurationError):
+        await make_monitor(config, api, store).collect()
+    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
+    result = await make_monitor(config, api, store).collect()
+    assert result["events_sent"] == 1
+    (job,) = store_jobs(store)
+    assert job.status == "complete" and job.read_failures == 0
 
 
 @pytest.mark.asyncio

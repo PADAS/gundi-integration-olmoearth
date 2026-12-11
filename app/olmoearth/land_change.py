@@ -32,6 +32,7 @@ from app.services.errors import (
     IntegrationBadResponseError,
     IntegrationConfigurationError,
     IntegrationConnectionError,
+    IntegrationError,
 )
 
 from .detection import CHANGE_DATE_PROPERTY, CHANGE_END_PROPERTY, Detection
@@ -255,6 +256,10 @@ async def list_run_ids(http: httpx.AsyncClient, base_url: str) -> list[str]:
             return sorted(set(ids), reverse=True)
 
 
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _check_manifest(manifest) -> None:
     """Raise for a manifest that does not say where its counts are, as far as
     counts_file and read_counts read it."""
@@ -263,13 +268,16 @@ def _check_manifest(manifest) -> None:
     sizes = manifest.get("sizes", {})
     for band in manifest.get("bands", []):
         low, high = band["levels"]
-        if not all(isinstance(value, int) for value in (low, high)):
+        if not (_is_count(low) and _is_count(high)):
             raise TypeError("a band's levels are not numbers")
         level = band.get("partition_level")
-        if level is not None and not isinstance(level, int):
+        if level is not None and not _is_count(level):
             raise TypeError("a band's partition level is not a number")
-        for name in band["files"]:
-            if not isinstance(sizes[name], int):
+        files = band["files"]
+        if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
+            raise TypeError("a band's files are not a list of names")
+        for name in files:
+            if not _is_count(sizes[name]):
                 raise TypeError(f"the size of {name} is not a number")
 
 
@@ -421,16 +429,26 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
                 if not groups:
                     continue
                 table = parquet.read_row_groups(groups, columns=_COLUMNS)
-            except (pa.ArrowException, KeyError) as exc:
+                keep = pc.and_(
+                    pc.equal(table["level"], level),
+                    pc.is_in(table["cell_id"], value_set=pa.array(file_cells, pa.uint64())),
+                )
+                rows.extend(table.filter(keep).to_pylist())
+            except IntegrationError:
+                raise
+            # pyarrow reports a damaged file as an Arrow error, an OSError (a bad
+            # footer, a short read) or a ValueError (a missing column).
+            except (pa.ArrowException, OSError, ValueError, KeyError) as exc:
+                # A range read that failed inside pyarrow keeps its own error, which
+                # says whether reading again may work.
+                cause = exc
+                while cause := cause.__cause__ or cause.__context__:
+                    if isinstance(cause, IntegrationError):
+                        raise cause from None
                 raise IntegrationBadResponseError(
                     f"Land change run {run.id} has counts that cannot be read "
                     f"({name}: {type(exc).__name__})."
                 ) from exc
-            keep = pc.and_(
-                pc.equal(table["level"], level),
-                pc.is_in(table["cell_id"], value_set=pa.array(file_cells, pa.uint64())),
-            )
-            rows.extend(table.filter(keep).to_pylist())
     return rows
 
 

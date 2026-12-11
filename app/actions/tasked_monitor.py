@@ -891,6 +891,10 @@ class Monitor:
         except Exception:
             logger.exception("Could not log: %s", message)
 
+    def _job_label(self, job: Job) -> str:
+        """What the job reads, as the activity log names it."""
+        return f"Prediction {job.prediction_id}"
+
     async def _stop_job(self, job: Job, status: JobStatus, error: str):
         job.status = status
         job.error = error
@@ -899,7 +903,7 @@ class Monitor:
         await log_action_activity(
             self.integration_id,
             COLLECT_ACTION,
-            f"Prediction {job.prediction_id} stopped ({status.value}): {error}",
+            f"{self._job_label(job)} stopped ({status.value}): {error}",
             level=LogLevel.WARNING,
             data={"job": job.name, "prediction_id": job.prediction_id, "status": status.value},
         )

@@ -60,6 +60,8 @@ class Job(BaseModel):
     # reason; they were not delivered. Kept here so they stay known if the
     # activity-log entry naming them is lost.
     set_aside: list[dict] = Field(default_factory=list)
+    # Collect runs in a row that could not read a monthly job's land change run.
+    read_failures: int = 0
     error: Optional[str] = None
 
     @root_validator

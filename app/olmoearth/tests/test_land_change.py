@@ -335,6 +335,9 @@ async def test_no_readable_run_is_a_bad_response(bucket):
     lambda manifest: manifest["bands"][0].pop("levels"),
     lambda manifest: manifest["bands"][0].pop("files"),
     lambda manifest: manifest["bands"][0].update(partition_level="seven"),
+    lambda manifest: manifest["bands"][0].update(files={"all.parquet": {}}),
+    lambda manifest: manifest.update(sizes={name: True for name in manifest["sizes"]}),
+    lambda manifest: manifest.update(sizes={name: -1 for name in manifest["sizes"]}),
 ])
 async def test_a_run_whose_manifest_does_not_place_its_counts_is_passed_over(bucket, damage):
     bucket.add_run("20261201")
@@ -359,3 +362,43 @@ async def test_counts_that_are_not_parquet_are_a_bad_response(bucket):
 def test_the_site_at_a_point_is_its_tile():
     west, south, east, north = lc.xy_bounds(X, Y, LEVEL)
     assert lc.site_at((west + east) / 2, (south + north) / 2) == f"tile:{LEVEL}-{X}-{Y}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", [
+    # The file's first and last bytes say Parquet; its footer does not parse.
+    lambda data: b"PAR1" + b"\x00" * (len(data) - 8) + b"PAR1",
+    lambda data: data[: len(data) // 2] + b"\x00" * (len(data) - len(data) // 2),
+])
+async def test_counts_with_a_damaged_footer_are_a_bad_response(bucket, damage):
+    bucket.add_run("20261201", [row(tile())])
+    run = await lc.find_run(BASE)
+    (name,) = run.manifest["files"]
+    key = f"20261201/lcc_counts_v1/{name}"
+    bucket.files[key] = damage(bucket.files[key])
+    with pytest.raises(IntegrationBadResponseError, match="counts that cannot be read"):
+        await lc.read_detections(BASE, run, area_over((0, 0)), ["mining"])
+
+
+@pytest.mark.asyncio
+async def test_counts_without_a_column_are_a_bad_response(bucket):
+    bucket.add_run("20261201", [row(tile())])
+    run = await lc.find_run(BASE)
+    (name,) = run.manifest["files"]
+    sink = io.BytesIO()
+    pq.write_table(pa.table({"level": pa.array([LEVEL], pa.uint8())}), sink)
+    bucket.files[f"20261201/lcc_counts_v1/{name}"] = sink.getvalue()
+    run.manifest["sizes"][name] = len(sink.getvalue())
+    with pytest.raises(IntegrationBadResponseError, match="counts that cannot be read"):
+        await lc.read_detections(BASE, run, area_over((0, 0)), ["mining"])
+
+
+@pytest.mark.asyncio
+async def test_a_counts_read_the_cdn_fails_keeps_its_status(bucket, monkeypatch):
+    bucket.add_run("20261201", [row(tile())])
+    run = await lc.find_run(BASE)
+    transport = httpx.MockTransport(lambda request: httpx.Response(503))
+    monkeypatch.setattr(lc, "_client", lambda: httpx.Client(transport=transport))
+    with pytest.raises(IntegrationBadResponseError) as raised:
+        await lc.read_detections(BASE, run, area_over((0, 0)), ["mining"])
+    assert raised.value.status_code == 503

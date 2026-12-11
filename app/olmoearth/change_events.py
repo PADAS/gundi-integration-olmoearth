@@ -124,8 +124,8 @@ def geohash(lat: float, lon: float, precision: int) -> str:
     return "".join(out)
 
 
-def geohash_centre(cell: str) -> tuple[float, float]:
-    """The latitude and longitude at the middle of a geohash cell."""
+def geohash_bounds(cell: str) -> tuple[float, float, float, float]:
+    """A geohash cell's west, south, east and north edges in degrees."""
     lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
     even = True
     for character in cell:
@@ -138,7 +138,7 @@ def geohash_centre(cell: str) -> tuple[float, float]:
             else:
                 span[1] = middle
             even = not even
-    return (lat_range[0] + lat_range[1]) / 2, (lon_range[0] + lon_range[1]) / 2
+    return lon_range[0], lat_range[0], lon_range[1], lat_range[1]
 
 
 # The Land Change page's default minimum confidence, in percent. A change below it is
