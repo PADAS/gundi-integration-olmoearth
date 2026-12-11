@@ -74,8 +74,11 @@ CHANGE_SCORE_MAX = 255
 _LISTING_NS = {"s3": "http://doc.s3.amazonaws.com/2006-03-01"}
 _COLUMNS = [
     "level", "cell_id", "pre_change", "post_change",
-    "start_from", "end_until", "confidence_min", "pixel_count",
+    "start_from", "start_until", "end_until", "confidence_min", "pixel_count",
 ]
+# The counts bin dates by month for the run's last 24 months and by calendar year
+# before that; a bin longer than this is a year.
+LONGEST_MONTH_DAYS = 31
 TIMEOUT = httpx.Timeout(30.0)
 
 
@@ -260,25 +263,53 @@ def _is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
+def _band_levels(band) -> Optional[tuple[int, int]]:
+    """A band's first and last level, or None for a band that does not say."""
+    levels = band.get("levels") if isinstance(band, dict) else None
+    if (
+        isinstance(levels, (list, tuple))
+        and len(levels) == 2
+        and all(_is_count(level) and level <= MAX_LEVEL for level in levels)
+        and levels[0] <= levels[1]
+    ):
+        return levels[0], levels[1]
+    return None
+
+
+def _band_at(manifest: dict, level: int) -> Optional[dict]:
+    """The band holding ``level``'s counts. A band whose levels cannot be read is
+    passed by: it may hold levels monitors never read."""
+    for band in manifest.get("bands", []):
+        levels = _band_levels(band)
+        if levels and levels[0] <= level <= levels[1]:
+            return band
+    return None
+
+
 def _check_manifest(manifest) -> None:
-    """Raise for a manifest that does not say where its counts are, as far as
-    counts_file and read_counts read it."""
+    """Raise for a manifest that does not say where the counts monitors read are
+    (those at DETECTION_LEVEL), as far as counts_file, read_counts and
+    detections_from_counts read it. Other bands are not checked: a fault in one
+    costs monitors nothing."""
     if not isinstance(manifest, dict):
         raise TypeError("it is not an object")
-    sizes = manifest.get("sizes", {})
-    for band in manifest.get("bands", []):
-        low, high = band["levels"]
-        if not (_is_count(low) and _is_count(high)):
-            raise TypeError("a band's levels are not numbers")
-        level = band.get("partition_level")
-        if level is not None and not _is_count(level):
-            raise TypeError("a band's partition level is not a number")
-        files = band["files"]
-        if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
-            raise TypeError("a band's files are not a list of names")
-        for name in files:
-            if not _is_count(sizes[name]):
-                raise TypeError(f"the size of {name} is not a number")
+    if not isinstance(manifest.get("bands"), list) or not isinstance(manifest.get("sizes"), dict):
+        raise TypeError("it does not list its counts files")
+    band = _band_at(manifest, DETECTION_LEVEL)
+    if band is None:
+        raise ValueError(f"it has no counts at level {DETECTION_LEVEL}")
+    partition = band.get("partition_level")
+    if partition is not None and not (_is_count(partition) and partition <= MAX_LEVEL):
+        raise TypeError("a band's partition level is not a level")
+    files = band["files"]
+    if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
+        raise TypeError("a band's files are not a list of names")
+    for name in files:
+        if not _is_count(manifest["sizes"][name]):
+            raise TypeError(f"the size of {name} is not a number")
+    pixel_area = manifest.get("pixel_area_sq_m", 100.0)
+    if isinstance(pixel_area, bool) or not isinstance(pixel_area, (int, float)) or pixel_area <= 0:
+        raise TypeError("its pixel area is not a number")
 
 
 async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Optional[LandChangeRun]:
@@ -289,8 +320,25 @@ async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Option
     _raise_for_status(response, f"land change run {run_id}")
     try:
         manifest = response.json()
-        _check_manifest(manifest)
         run_date = date.fromisoformat(manifest["run_date"])
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IntegrationBadResponseError(
+            f"Land change run {run_id} has a manifest that cannot be read ({exc!r})."
+        ) from exc
+    bands, sizes = manifest.get("bands"), manifest.get("sizes")
+    if not (
+        isinstance(bands, list)
+        and bands
+        and all(isinstance(b, dict) and "levels" in b and "files" in b for b in bands)
+        and isinstance(sizes, dict)
+    ):
+        # Accepted, every tile would find no file, and the run would be read as one
+        # without changes, never to be read again.
+        raise IntegrationBadResponseError(
+            f"Land change run {run_id} has a manifest without its counts files."
+        )
+    try:
+        _check_manifest(manifest)
     except (ValueError, KeyError, TypeError) as exc:
         raise IntegrationBadResponseError(
             f"Land change run {run_id} has a manifest that cannot be read ({exc!r})."
@@ -376,15 +424,15 @@ class _RangeFile(io.RawIOBase):
 
 def counts_file(run: LandChangeRun, cell: int) -> Optional[str]:
     """The counts file holding a tile's rows, or None if the run has none for it."""
-    level = tile_level(cell)
-    for band in run.manifest.get("bands", []):
-        low, high = band["levels"]
-        if low <= level <= high:
-            if band.get("partition_level") is None:
-                return band["files"][0] if band["files"] else None
-            name = f"z{low:02d}-{high:02d}/{tile_token(parent(cell, band['partition_level']))}.parquet"
-            return name if name in band["files"] else None
-    return None
+    band = _band_at(run.manifest, tile_level(cell))
+    if band is None:
+        return None
+    if band.get("partition_level") is None:
+        return band["files"][0] if band["files"] else None
+    low, high = _band_levels(band)
+    name = f"z{low:02d}-{high:02d}/{tile_token(parent(cell, band['partition_level']))}.parquet"
+    # sizes names every file: a lookup, not a scan of the band's list per tile.
+    return name if name in run.manifest["sizes"] else None
 
 
 def _wanted_row_groups(metadata, level: int, cells: list[int]) -> list[int]:
@@ -422,8 +470,8 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
         for name, file_cells in sorted(by_file.items()):
             file_cells.sort()
             level = tile_level(file_cells[0])
-            raw = _RangeFile(http, run.counts_url(base_url, name), run.manifest["sizes"][name])
             try:
+                raw = _RangeFile(http, run.counts_url(base_url, name), run.manifest["sizes"][name])
                 parquet = pq.ParquetFile(io.BufferedReader(raw, buffer_size=1 << 20))
                 groups = _wanted_row_groups(parquet.metadata, level, file_cells)
                 if not groups:
@@ -438,7 +486,7 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
                 raise
             # pyarrow reports a damaged file as an Arrow error, an OSError (a bad
             # footer, a short read) or a ValueError (a missing column).
-            except (pa.ArrowException, OSError, ValueError, KeyError) as exc:
+            except (pa.ArrowException, OSError, ValueError, KeyError, TypeError) as exc:
                 # A range read that failed inside pyarrow keeps its own error, which
                 # says whether reading again may work.
                 cause = exc
@@ -468,12 +516,23 @@ def tile_site(x: int, y: int, level: int = DETECTION_LEVEL) -> str:
     return f"tile:{level}-{x}-{y}"
 
 
-def site_at(lng: float, lat: float, level: int = DETECTION_LEVEL) -> str:
+def tile_site_at(lon: float, lat: float, level: int = DETECTION_LEVEL) -> str:
     """The site ID of the tile holding a point."""
-    last = (1 << level) - 1
-    x = min(last, max(0, math.floor(_x_of(lng, level))))
-    y = min(last, max(0, math.floor(_y_of(lat, level))))
+    n = 1 << level
+    x = min(n - 1, max(0, math.floor(_x_of(lon, level))))
+    y = min(n - 1, max(0, math.floor(_y_of(lat, level))))
     return tile_site(x, y, level)
+
+
+def date_precision(rows: list[dict]) -> str:
+    """"year" when the earliest start is a calendar-year bin, else "month"."""
+    first = min(row["start_from"] for row in rows)
+    starts = [row for row in rows if row["start_from"] == first]
+    long_bin = any(
+        row.get("start_until") and (row["start_until"] - first).days > LONGEST_MONTH_DAYS
+        for row in starts
+    )
+    return "year" if long_bin else "month"
 
 
 def _what_was_lost(rows: list[dict]) -> list[str]:
@@ -561,6 +620,7 @@ def detections_from_counts(
                         CHANGE_SCORE_PROPERTY: round(confidence * CHANGE_SCORE_MAX / 100),
                         "oe_area_sq_km": round(pixels * pixel_area / 1e6, 4),
                         "oe_land_change_run": run.id,
+                        "change_date_precision": date_precision(group_rows),
                     },
                 )
             )

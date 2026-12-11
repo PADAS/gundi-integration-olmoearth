@@ -338,6 +338,10 @@ async def test_no_readable_run_is_a_bad_response(bucket):
     lambda manifest: manifest["bands"][0].update(files={"all.parquet": {}}),
     lambda manifest: manifest.update(sizes={name: True for name in manifest["sizes"]}),
     lambda manifest: manifest.update(sizes={name: -1 for name in manifest["sizes"]}),
+    lambda manifest: manifest["bands"][0].update(partition_level=31),
+    lambda manifest: manifest["bands"][0].update(levels=[12, 15]),
+    lambda manifest: manifest.update(pixel_area_sq_m="100 m2"),
+    lambda manifest: manifest.update(pixel_area_sq_m=0),
 ])
 async def test_a_run_whose_manifest_does_not_place_its_counts_is_passed_over(bucket, damage):
     bucket.add_run("20261201")
@@ -361,7 +365,7 @@ async def test_counts_that_are_not_parquet_are_a_bad_response(bucket):
 
 def test_the_site_at_a_point_is_its_tile():
     west, south, east, north = lc.xy_bounds(X, Y, LEVEL)
-    assert lc.site_at((west + east) / 2, (south + north) / 2) == f"tile:{LEVEL}-{X}-{Y}"
+    assert lc.tile_site_at((west + east) / 2, (south + north) / 2) == f"tile:{LEVEL}-{X}-{Y}"
 
 
 @pytest.mark.asyncio
@@ -402,3 +406,58 @@ async def test_a_counts_read_the_cdn_fails_keeps_its_status(bucket, monkeypatch)
     with pytest.raises(IntegrationBadResponseError) as raised:
         await lc.read_detections(BASE, run, area_over((0, 0)), ["mining"])
     assert raised.value.status_code == 503
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop", [
+    {"bands": None}, {"bands": []}, {"bands": [{"levels": [12, 16]}]}, {"sizes": None},
+])
+async def test_a_manifest_without_its_counts_files_is_passed_over(bucket, drop):
+    # Accepted, the run would be read as one without changes and never read again.
+    bucket.add_run("20261201")
+    bucket.add_run("20270101")
+    path = "20270101/lcc_counts_v1/manifest.json"
+    manifest = json.loads(bucket.files[path])
+    manifest.update(drop)
+    bucket.files[path] = json.dumps({k: v for k, v in manifest.items() if v is not None}).encode()
+    assert (await lc.find_run(BASE)).id == "20261201"
+    with pytest.raises(IntegrationBadResponseError, match="without its counts files"):
+        await lc.find_run(BASE, pinned="20270101")
+
+
+def test_a_tiles_file_is_found_by_name():
+    name = f"z12-16/{lc.tile_token(lc.parent(tile(), 7))}.parquet"
+    run = lc.LandChangeRun(id="r", run_date=D(2026, 11, 22), manifest={
+        "bands": [{"levels": [12, 16], "partition_level": 7, "files": [name]}],
+        "sizes": {name: 1},
+    })
+    assert lc.counts_file(run, tile()) == name
+    assert lc.counts_file(run, lc.tile_id(0, 0, LEVEL)) is None
+
+
+def test_changes_dated_only_to_the_year_say_so():
+    area = area_over((0, 0), (1, 0))
+    yearly = row(tile(), start=D(2022, 1, 1))
+    yearly["start_until"] = D(2023, 1, 1)
+    (older,) = detections([yearly, row(tile(1), start=D(2026, 8, 1))], area)
+    assert older.properties["change_date_precision"] == "year"
+    (recent,) = detections([row(tile(), start=D(2026, 8, 1))], area)
+    assert recent.properties["change_date_precision"] == "month"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("coarse", [
+    {"levels": [0, 8], "partition_level": None, "files": ["z00-08/missing.parquet"]},
+    {"levels": "all", "files": {}},
+    {"levels": [0, 40], "files": []},
+])
+async def test_a_fault_in_a_band_monitors_never_read_does_not_cost_the_run(bucket, coarse):
+    bucket.add_run("20261201", [row(tile())])
+    name = "20261201/lcc_counts_v1/manifest.json"
+    manifest = json.loads(bucket.files[name])
+    manifest["bands"].insert(0, coarse)
+    bucket.files[name] = json.dumps(manifest).encode()
+    run = await lc.find_run(BASE)
+    assert run.id == "20261201"
+    (found,) = await lc.read_detections(BASE, run, area_over((0, 0)), ["mining"])
+    assert found.properties["changed_pixels"] == 10

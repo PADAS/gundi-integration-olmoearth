@@ -1161,10 +1161,19 @@ class Monitor:
         # submit() never starts a prediction while another is active, so there is
         # at most one job to collect.
         job = next((j for j in self.state.jobs if j.status in ACTIVE_JOB_STATUSES), None)
-        if job and await self._ready_for_paging(job):
-            while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
-                sent += await self._collect_page(job)
-                pages += 1
+        try:
+            if job and await self._ready_for_paging(job):
+                while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
+                    sent += await self._collect_page(job)
+                    pages += 1
+        except (
+            IntegrationConfigurationError,
+            IntegrationBadResponseError,
+            IntegrationConnectionError,
+        ) as exc:
+            # A result that could not be read, like a job that could not start, is
+            # raised after the thumbnails of events already sent have gone out.
+            unstarted = unstarted or exc
         thumbnails_tried = await self.deliver_thumbnails()
         if unstarted:
             raise unstarted
@@ -1178,7 +1187,7 @@ class Monitor:
             "thumbnails_attempted": thumbnails_tried,
             "thumbnails_pending": len(self.state.thumbnails),
             "pages_read": pages,
-            "known_changes": len(self.state.alerts),
+            "known_changes": sum(alert.same_as is None for alert in self.state.alerts.values()),
             # Only the job this run worked on, so log entries stay short as history grows.
             "job": worked_on and {
                 "prediction_id": worked_on.prediction_id,

@@ -103,6 +103,12 @@ def _change_end(detection: Detection) -> Optional[date]:
     return parse_change_date(raw[CHANGE_END_PROPERTY]) if CHANGE_END_PROPERTY in raw else None
 
 
+def geohash_center(code: str) -> tuple[float, float]:
+    """The longitude and latitude at the middle of a geohash cell."""
+    west, south, east, north = geohash_bounds(code)
+    return (west + east) / 2, (south + north) / 2
+
+
 def geohash(lat: float, lon: float, precision: int) -> str:
     lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
     bits, cell, even, out = 0, 0, True, []
@@ -204,8 +210,13 @@ def site_of(detection: Detection, position_site: str, alerts: dict[str, AlertRec
     if not detection.sites:
         return position_site
     for site in (*detection.sites, position_site):
-        if alert_key(site, detection.change_type) in alerts:
+        record = alerts.get(alert_key(site, detection.change_type))
+        if record is None:
+            continue
+        if record.same_as is None:
             return site
+        if alert_key(record.same_as, detection.change_type) in alerts:
+            return record.same_as
     return detection.sites[0]
 
 
@@ -245,7 +256,11 @@ def build_event(
             "first_discovered_at": context.now.isoformat(),
             "last_seen_at": context.now.isoformat(),
             "estimated_change_date": detection.changed_on.isoformat(),
-            "change_date_precision": CHANGE_DATE_PRECISION,
+            # The model's, unless the detection knows better (the global map's older
+            # changes are dated only to the year).
+            "change_date_precision": detection.properties.get(
+                "change_date_precision", CHANGE_DATE_PRECISION
+            ),
             "prediction_reference_time": context.reference_time,
             "site_id": site,
             **form_fields(detection),
@@ -316,6 +331,10 @@ def plan_events(
         event = build_event(detection, context, alerts)
         details = event["event_details"]
         key = alert_key(details["site_id"], detection.change_type)
+        if key in alerts and alerts[key].same_as is not None:
+            # It points to a record that is gone (site_of follows one that is not),
+            # so it stands for nothing.
+            del alerts[key]
         action = route(
             alerts,
             key,

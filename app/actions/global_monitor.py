@@ -9,7 +9,7 @@ the tasked monitor's own code.
 """
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import timedelta
 from typing import Iterable, Optional
 
 from app import settings
@@ -37,60 +37,19 @@ MOVED_ERROR = "Stopped when this monitor moved to OlmoEarth's global land change
 # How a run that will not become readable answers: its folder or a counts file is
 # gone. Any other status may pass, so the read is tried again.
 RUN_GONE_STATUSES = (None, 403, 404)
-# Collect runs in a row that find a job's run gone before the job is stopped: a day
-# of scheduled runs, so a CDN fault, a manifest being republished or a deployment's
-# mistake does not cost every monitor the run.
-RUN_READ_ATTEMPTS = 6
-_POSITION_SITE = f"gh{SITE_PRECISION}"
+# How long a job's run may stay gone or unreadable before the job is stopped. Time,
+# not a count of failed runs: one fault is retried, and redelivered, several times
+# within minutes. Long enough for a CDN fault, a manifest being republished or a
+# deployment's mistake to be put right.
+RUN_UNREADABLE_FOR = timedelta(days=1)
 
 
-def _position_cell(key: str) -> Optional[tuple[tuple[float, float, float, float], str]]:
-    """The cell and change type of an alert keyed by position, or None for another."""
-    scheme, _, rest = key.partition(":")
-    cell, _, change_type = rest.partition(":")
-    if scheme != _POSITION_SITE or len(cell) != SITE_PRECISION or not change_type:
-        return None
-    try:
-        return geohash_bounds(cell), change_type
-    except ValueError:
-        return None
-
-
-def _sent_at(record: AlertRecord) -> datetime:
-    # Records from the oldest saved states may carry a time without a zone.
-    at = record.first_sent_at
-    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
-
-
-def keyed_by_tile(alerts: dict[str, AlertRecord]) -> dict[str, AlertRecord]:
-    """Alerts keyed by position, keyed as the global map's detections are.
-
-    A tasked monitor's alert is keyed by its polygon's position (a geohash cell) and
-    the tasked model's change name; a global detection by its tiles and the map's
-    name. Each such alert moves to the map's name for its change and to the tile its
-    cell is in, so the map's detection of the change there updates the event the
-    tasked monitor sent. A cell on a tile edge is in up to four tiles, and the alert
-    is kept under each, since the change may be in any of them. Where two alerts
-    land on one tile, the earlier event that can be updated stays.
-    """
-    moved: dict[str, AlertRecord] = {}
-    by_age = sorted(
-        alerts.items(), key=lambda item: (item[1].gundi_event_id is None, _sent_at(item[1]))
-    )
-    for key, record in by_age:
-        position = _position_cell(key)
-        if position is None:
-            moved.setdefault(key, record)
-            continue
-        (west, south, east, north), change_type = position
-        wanted = land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type)
-        # Just inside the cell: an edge it shares with a tile is not in the next tile.
-        inset = 1e-9
-        west, south, east, north = west + inset, south + inset, east - inset, north - inset
-        corners = ((west, south), (west, north), (east, south), (east, north))
-        for site in sorted({land_change.site_at(lon, lat) for lon, lat in corners}):
-            moved.setdefault(alert_key(site, wanted), record.copy(deep=True))
-    return moved
+def run_is_gone(exc: Exception) -> bool:
+    """Whether a failed read says the run is gone or unreadable (or the job's area
+    too large for it), not that the CDN failed to serve it."""
+    if isinstance(exc, IntegrationConfigurationError):
+        return True
+    return isinstance(exc, IntegrationBadResponseError) and exc.status_code in RUN_GONE_STATUSES
 
 
 def run_jobs(state: MonitorState) -> list[Job]:
@@ -151,16 +110,6 @@ class GlobalMonitor(Monitor):
             ) + "."
         await self._warn(message)
 
-    async def flush_outbox(self) -> list[dict]:
-        created = await super().flush_outbox()
-        # Alerts a tasked monitor keyed by position move to the map's tiles. Only
-        # with no page waiting: a page finds its alerts by the keys it was built
-        # with, and its new events get their Gundi IDs as it is delivered.
-        if any(_position_cell(key) for key in self.state.alerts):
-            self.state.alerts = keyed_by_tile(self.state.alerts)
-            await self.save()
-        return created
-
     def _job_label(self, job: Job) -> str:
         return f"Land change run {job.result_id}"
 
@@ -195,8 +144,11 @@ class GlobalMonitor(Monitor):
         """
         if any(job.status in ACTIVE_JOB_STATUSES for job in self.state.jobs):
             return
+        self._rekey_position_alerts()
         run = await current_run()
-        if any(job.result_id == run.id for job in run_jobs(self.state)):
+        existing = next((job for job in run_jobs(self.state) if job.result_id == run.id), None)
+        if existing is not None:
+            await self._resume_if_readable(existing)
             return
         # Before the run becomes a job, so an area too large to read says so here
         # instead of failing every read of it.
@@ -222,6 +174,71 @@ class GlobalMonitor(Monitor):
         )
         await self.save()
 
+    def _rekey_position_alerts(self) -> None:
+        """Key the changes a taken-over tasked monitor alerted as the global map does.
+
+        A tasked monitor keyed a change to a geohash cell (``gh7:``) and the tasked
+        model's type name; the global map keys it to a tile (land_change.tile_site)
+        and its own legend's name. Each such alert moves to the tile holding its
+        cell's centre, under the global name, keeping its event, so the change found
+        again updates that event instead of getting a second one. A cell can lie
+        across a tile edge, with the change in the other tile: that tile gets a
+        record pointing to the alert (AlertRecord.same_as), so the change found
+        there reaches the same event. Only once the outbox is delivered: a pending
+        event finds its alert by the old key. An alert whose new key is taken, or
+        whose cell cannot be read, stays as it is.
+        """
+        if self.state.outbox is not None:
+            return
+        alerts = self.state.alerts
+        prefix = f"gh{SITE_PRECISION}:"
+        for key in [key for key in alerts if key.startswith(prefix)]:
+            site, _, change_type = key.rpartition(":")
+            try:
+                west, south, east, north = geohash_bounds(site[len(prefix):])
+            except ValueError:
+                continue
+            wanted = land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type)
+            home = land_change.tile_site_at((west + east) / 2, (south + north) / 2)
+            if alert_key(home, wanted) in alerts:
+                continue
+            record = alerts[alert_key(home, wanted)] = alerts.pop(key)
+            # Just inside the cell: an edge it shares with a tile is not in the next.
+            inset = 1e-9
+            for lon, lat in (
+                (west + inset, south + inset), (west + inset, north - inset),
+                (east - inset, south + inset), (east - inset, north - inset),
+            ):
+                other = land_change.tile_site_at(lon, lat)
+                if other != home:
+                    alerts.setdefault(
+                        alert_key(other, wanted),
+                        AlertRecord(
+                            first_sent_at=record.first_sent_at,
+                            last_run_id=record.last_run_id,
+                            same_as=home,
+                        ),
+                    )
+
+    async def _resume_if_readable(self, job: Job) -> None:
+        """Read on a job stopped because its run could not be read, if it now can.
+
+        The run is still the newest, so nothing else would bring its changes. Asked
+        quietly on each collect run: a run that stays unreadable was reported when
+        its job stopped.
+        """
+        if job.status != JobStatus.FAILED or job.unreadable_since is None:
+            return
+        try:
+            await self._run_detections(job)
+        except (IntegrationConfigurationError, IntegrationBadResponseError) as exc:
+            if run_is_gone(exc):
+                return
+            raise
+        job.status, job.error, job.unreadable_since = JobStatus.COLLECTING, None, None
+        await self.save()
+        await self._warn(f"{self._job_label(job)} can be read again, and is read on.")
+
     async def _ready_for_paging(self, job: Job) -> bool:
         # A published run is complete; there is nothing to wait for.
         self.olmoearth_status = "completed"
@@ -244,23 +261,23 @@ class GlobalMonitor(Monitor):
         try:
             detections = await self._run_detections(job)
         except (IntegrationConfigurationError, IntegrationBadResponseError) as exc:
-            if (
-                isinstance(exc, IntegrationBadResponseError)
-                and exc.status_code not in RUN_GONE_STATUSES
-            ):
+            if not run_is_gone(exc):
                 raise
             # The run was withdrawn or cannot be read, or the job's area is too
             # large. It may yet be put right, so the job is stopped only once that
-            # has lasted RUN_READ_ATTEMPTS runs. Stopped, so the next run is read:
-            # while a job is active no other starts, and every run looks back over
-            # the same years.
-            job.read_failures += 1
-            if job.read_failures < RUN_READ_ATTEMPTS:
+            # has lasted RUN_UNREADABLE_FOR. Stopped, so the next run is read: while
+            # a job is active no other starts, and every run looks back over the
+            # same years. unreadable_since stays on the stopped job, which is read
+            # on if its run can be read again while it is the newest
+            # (_resume_if_readable).
+            if job.unreadable_since is None:
+                job.unreadable_since = self.now
                 await self.save()
+            if self.now - job.unreadable_since < RUN_UNREADABLE_FOR:
                 raise
             await self._stop_job(job, JobStatus.FAILED, exc.message)
             return None
-        job.read_failures = 0
+        job.unreadable_since = None
         page = detections[job.offset : job.offset + tasked_monitor.FEATURE_PAGE_SIZE]
         return page, len(page), job.offset + len(page) >= len(detections)
 
@@ -292,10 +309,13 @@ class GlobalMonitor(Monitor):
         elif job.status in ACTIVE_JOB_STATUSES:
             next_step = "Collect LCC Events is reading the newest run."
         elif job.status != JobStatus.COMPLETE:
-            next_step = (
-                f"Reading the newest run stopped ({job.status.value}): {job.error} "
-                "It is not read again; the next run is read once it is published."
+            again = (
+                "It is read on if it can be read again; otherwise the next run is read "
+                "once it is published."
+                if job.unreadable_since
+                else "It is not read again; the next run is read once it is published."
             )
+            next_step = f"Reading the newest run stopped ({job.status.value}): {job.error} {again}"
         else:
             next_step = "The newest run is read. The next run is read once it is published."
         return {

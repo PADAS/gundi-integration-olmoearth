@@ -57,9 +57,12 @@ is not used in its place.
 
 A monthly monitor saved when monthly monitors submitted their own predictions carries on
 without a reset. On its first Collect LCC Events run it keeps its alerted changes, any page
-waiting to be delivered and queued thumbnails, so a change it already sent updates that
-event rather than creating a second one. A prediction it was still waiting for or reading
-is stopped and named in the activity log.
+waiting to be delivered and queued thumbnails. A prediction it was still waiting for or
+reading is stopped and named in the activity log. Once nothing is waiting to be delivered,
+each change it alerted moves from its geohash cell and the tasked model's type name to the
+tile holding that cell and the global map's name (`mining` becomes
+`new_mining_or_quarry`), so the global map finding the change again updates its event
+rather than creating a second one.
 
 Listing the folder works because the CDN can read the whole bucket. If that ever stops,
 monitors report that no run is published, and `OLMOEARTH_LAND_CHANGE_RUN` keeps them going.
@@ -85,7 +88,8 @@ become one detection:
   could sharpen them to 10 m pixels later.
 - **Dates:** from the start of the earliest month a change started to the end of the latest
   month one ended, capped at the run's last day of imagery. The counts give months for the
-  last 24 months and calendar years before that. They are sent as `ts_start`/`ts_end`, so
+  last 24 months and calendar years before that; an event says which in
+  `change_date_precision` (`month` or `year`). They are sent as `ts_start`/`ts_end`, so
   the events look the same as a weekly monitor's.
 - **Details:** `post_change`, what it replaced (`pre_change`), `changed_pixels`, the area in
   km², the highest confidence bucket and the run it came from.

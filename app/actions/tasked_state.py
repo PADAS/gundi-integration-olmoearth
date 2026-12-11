@@ -60,8 +60,10 @@ class Job(BaseModel):
     # reason; they were not delivered. Kept here so they stay known if the
     # activity-log entry naming them is lost.
     set_aside: list[dict] = Field(default_factory=list)
-    # Collect runs in a row that could not read a monthly job's land change run.
-    read_failures: int = 0
+    # When a monthly job's land change run was first found gone or unreadable, with
+    # no read of it working since. Kept on a job stopped for that reason, which is
+    # how it is told from one stopped for another.
+    unreadable_since: Optional[datetime] = None
     error: Optional[str] = None
 
     @root_validator

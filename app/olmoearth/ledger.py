@@ -31,6 +31,10 @@ class AlertRecord(BaseModel):
     # records saved before it was kept, and when an update was dropped undelivered;
     # the next detection then updates the event.
     change_fingerprint: Optional[str] = None
+    # Set on a record that only points to another site's record for the same change
+    # type (change_events.site_of follows it): the site where the change's event is
+    # kept. Such a record has no event of its own.
+    same_as: Optional[str] = None
 
 
 class EventUpdate(BaseModel):
