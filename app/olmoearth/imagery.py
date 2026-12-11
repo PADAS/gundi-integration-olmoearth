@@ -2,10 +2,14 @@
 
 import math
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 
+from PIL import Image, ImageDraw
 from shapely.geometry import box, shape
 
 COLLECTION = "sentinel-2-l2a"
+# A bright yellow that stands out against vegetation, soil, water and cloud.
+OUTLINE_COLOR = (255, 221, 0)
 
 
 def thumbnail_area(event):
@@ -19,6 +23,18 @@ def thumbnail_area(event):
     if not (-180 <= bounds[0] < bounds[2] <= 180 and -85 <= bounds[1] < bounds[3] <= 85):
         raise ValueError("Thumbnail bounds cross the supported map extent")
     return bounds
+
+
+def thumbnail_filename(event: dict, side: str, collected_on: str) -> str:
+    """A name that says what the image shows, as EarthRanger lists attachments:
+    "Before - new building - Sentinel-2 - 30 Jul 2026.png"."""
+    change = event["event_details"].get("change_outcome")
+    day = datetime.fromisoformat(collected_on[:10])
+    parts = [side.capitalize()]
+    if change:
+        parts.append(str(change).replace("_", " "))
+    parts += ["Sentinel-2", f"{day.day} {day:%b %Y}"]
+    return " - ".join(parts) + ".png"
 
 
 async def select_thumbnail(api, event, side, today):
@@ -51,7 +67,7 @@ async def select_thumbnail(api, event, side, today):
         if shape(props["geometry"]).covers(region):
             date = props["collected_at"][:10]
             return {
-                "filename": f"{side}-{date}-sentinel2.png",
+                "filename": thumbnail_filename(event, side, date),
                 "query": {
                     "collection": COLLECTION, "bbox": bounds, "width": 512,
                     "filters": {"id": {"inc": [scene["id"]]}},
@@ -62,3 +78,35 @@ async def select_thumbnail(api, event, side, today):
                 },
             }
     return None
+
+
+def outline_change(png: bytes, bounds: list, geometry: dict) -> bytes:
+    """The thumbnail with the change's polygon drawn on it, as an outline only.
+
+    OlmoEarth renders imagery without overlays, so the outline is drawn here. The
+    image covers ``bounds`` (west, south, east, north); over a thumbnail's 1 to 2 km
+    a linear map from degrees to pixels is accurate to well under a pixel.
+    """
+    image = Image.open(BytesIO(png))
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    width, height = image.size
+    west, south, east, north = bounds
+
+    def pixel(lon: float, lat: float) -> tuple:
+        return (
+            (lon - west) / (east - west) * width,
+            (north - lat) / (north - south) * height,
+        )
+
+    area = shape(geometry)
+    polygons = getattr(area, "geoms", [area])
+    draw = ImageDraw.Draw(image)
+    line = max(2, round(width / 256))
+    for polygon in polygons:
+        for ring in (polygon.exterior, *polygon.interiors):
+            draw.line([pixel(x, y) for x, y in ring.coords], fill=OUTLINE_COLOR,
+                      width=line, joint="curve")
+    out = BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()

@@ -1,11 +1,12 @@
 """A detected change, independent of the result format it was read from.
 
-A tasked monitor builds detections from features-search polygons. A global
-monitor will build them from the change map's pixels. Either way, the event
-code reads only a ``Detection``.
+Both kinds of monitor build detections from features-search polygons: a tasked
+monitor from its own prediction's result, a monthly one from the global land
+change map's. Either way, the event code reads only a ``Detection``.
 """
 
 from dataclasses import dataclass
+from typing import Tuple
 from datetime import date, datetime, timezone
 
 from app.services.errors import IntegrationBadResponseError
@@ -39,6 +40,10 @@ class Detection:
     # The estimated change date (the start of the change window).
     changed_on: date
     properties: dict
+    # Site IDs that stay the same from run to run, for a source that has them (the
+    # global map's tiles), most preferred first. A change is keyed to one of them
+    # (change_events.site_of); without any, to its position.
+    sites: Tuple[str, ...] = ()
 
     def model_properties(self) -> dict:
         return model_properties(self.properties)

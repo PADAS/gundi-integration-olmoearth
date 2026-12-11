@@ -21,9 +21,22 @@ from .core import (
 
 
 class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
-    api_token: pydantic.SecretStr = FieldWithUIOptions(
-        ..., title="OlmoEarth API token", ui_options=UIOptions(widget="password")
+    # Monthly monitors read the public land change map and render thumbnails with the
+    # deployment's own token (OLMOEARTH_API_TOKEN_FILE) when it is set. Everything that works in the integration's own OlmoEarth
+    # projects (the project and model lists, weekly monitors) needs this token.
+    api_token: Optional[pydantic.SecretStr] = FieldWithUIOptions(
+        None,
+        title="OlmoEarth API token (optional)",
+        description="Monthly monitors can leave this empty and use the connector's own token. Weekly monitors need a token of your own.",
+        ui_options=UIOptions(widget="password"),
     )
+
+    @pydantic.validator("api_token", pre=True)
+    def blank_token_is_none(cls, value):
+        # The portal's password field submits "" when left empty, which the form
+        # allows; it means no token of the integration's own.
+        secret = value.get_secret_value() if isinstance(value, pydantic.SecretStr) else value
+        return None if isinstance(secret, str) and not secret.strip() else value
 
 
 class Cadence(str, Enum):
@@ -59,6 +72,24 @@ def _reference(action: str, params: Optional[dict] = None, target: str = "self")
 
 MAX_IMAGERY_LAG_DAYS = 730
 
+# Weekly monitors submit their own ("tasked") predictions; monthly monitors read the
+# global land change map OlmoEarth publishes each month. Only monthly monitors are
+# offered for now. Weekly monitors are paused, not removed: their code
+# (tasked_monitor.py) and tests stay, and turning this on shows the frequency and the
+# settings only they use (WEEKLY_ONLY_FIELDS) on the form again.
+WEEKLY_MONITORS_ENABLED = False
+WEEKLY_ONLY_FIELDS = (
+    "project_id",
+    "model_id",
+    "viewer_config_id",
+    "cadence",
+    "schedule_start",
+    "extra_prediction_on",
+    "imagery_lag_days",
+)
+# What a weekly monitor cannot run without, now that the form may leave it out.
+WEEKLY_REQUIRED_FIELDS = ("project_id", "model_id", "schedule_start")
+
 
 class PullEventsConfig(PullActionConfiguration):
     viewer_config_id: Optional[UUID] = FieldWithUIOptions(
@@ -66,13 +97,13 @@ class PullEventsConfig(PullActionConfiguration):
         title="Public OlmoEarth viewer config",
         description="Completed predictions and results will be published in this existing public viewer before events are sent.",
     )
-    project_id: UUID = FieldWithUIOptions(
-        ...,
+    project_id: Optional[UUID] = FieldWithUIOptions(
+        None,
         title="OlmoEarth project",
         description="The project's UUID, as in its Studio URL (/projects/<uuid>).",
     )
-    model_id: UUID = FieldWithUIOptions(
-        ...,
+    model_id: Optional[UUID] = FieldWithUIOptions(
+        None,
         title="LCC model",
         description="The model's UUID, as in its Studio URL. Use a model configured to vectorize post_change and emit ISO date properties.",
     )
@@ -91,8 +122,8 @@ class PullEventsConfig(PullActionConfiguration):
         title="Prediction frequency",
         ui_options=UIOptions(widget="select"),
     )
-    schedule_start: date = FieldWithUIOptions(
-        ...,
+    schedule_start: Optional[date] = FieldWithUIOptions(
+        None,
         title="First prediction date (UTC)",
         description="The schedule starts from the first date on or after today; changing this or the frequency restarts it.",
     )
@@ -134,6 +165,14 @@ class PullEventsConfig(PullActionConfiguration):
         @staticmethod
         def schema_extra(schema, model):
             schema["properties"]["area_of_interest"]["type"] = "string"
+            if not WEEKLY_MONITORS_ENABLED:
+                # Left out of the published form, so monitors are monthly. Saved
+                # values stay in the configuration and still validate.
+                for name in WEEKLY_ONLY_FIELDS:
+                    schema["properties"].pop(name, None)
+                schema["required"] = [
+                    name for name in schema.get("required", []) if name not in WEEKLY_ONLY_FIELDS
+                ]
 
     @pydantic.validator("area_of_interest", pre=True)
     def parse_area(cls, value):
@@ -159,12 +198,26 @@ class PullEventsConfig(PullActionConfiguration):
             raise ValueError("Select at least one change type or enable Select all")
         return values
 
+    @pydantic.root_validator
+    def weekly_needs_its_settings(cls, values):
+        if values.get("cadence") == Cadence.WEEKLY:
+            missing = [name for name in WEEKLY_REQUIRED_FIELDS if values.get(name) is None]
+            if missing:
+                raise ValueError(f"A weekly monitor needs {', '.join(missing)}")
+        return values
+
+    @property
+    def reads_global_map(self) -> bool:
+        """Monthly monitors read the global land change map; weekly ones submit their
+        own predictions. WEEKLY_MONITORS_ENABLED changes only what the form offers."""
+        return self.cadence == Cadence.MONTHLY
+
     @classmethod
     def ui_schema(cls, *args, **kwargs):
         ui = super().ui_schema(*args, **kwargs)
         # The portal does not keep schema order; the model list depends on the
         # project, so the project comes first.
-        ui["ui:order"] = [
+        order = [
             "project_id",
             "model_id",
             "area_of_interest",
@@ -178,11 +231,18 @@ class PullEventsConfig(PullActionConfiguration):
             "event_type",
             "*",
         ]
-        ui.setdefault("project_id", {})["gundi:reference"] = _reference("list_projects")
-        # $data paths start at the field's containing object, so a sibling is its key.
-        ui.setdefault("model_id", {})["gundi:reference"] = _reference(
-            "list_models", {"project_id": {"$data": "project_id"}}
-        )
+        if WEEKLY_MONITORS_ENABLED:
+            ui.setdefault("project_id", {})["gundi:reference"] = _reference("list_projects")
+            # $data paths start at the field's containing object, so a sibling is its key.
+            ui.setdefault("model_id", {})["gundi:reference"] = _reference(
+                "list_models", {"project_id": {"$data": "project_id"}}
+            )
+        else:
+            # The form rejects an order naming a field the schema does not have.
+            order = [name for name in order if name not in WEEKLY_ONLY_FIELDS]
+            for name in WEEKLY_ONLY_FIELDS:
+                ui.pop(name, None)
+        ui["ui:order"] = order
         # The EarthRanger integration's own reference action, run at the destination.
         ui.setdefault("event_type", {})["gundi:reference"] = _reference(
             "list_event_types", target="destination"
@@ -199,7 +259,7 @@ class SubmitPredictionsConfig(PullActionConfiguration):
     run_on_schedule: bool = pydantic.Field(
         False,
         title="Enable scheduled prediction submission",
-        description="Uses the saved Collect LCC events configuration. Running manually also submits a due prediction.",
+        description="Weekly monitors only: monthly monitors read OlmoEarth's monthly global map and submit nothing. Uses the saved Collect LCC events configuration. Running manually also submits a due prediction.",
     )
 
 

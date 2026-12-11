@@ -7,7 +7,7 @@ import asyncio
 import calendar
 import logging
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional, Union
+from typing import Iterable, Optional, Union
 
 from app.olmoearth.change_events import EventContext, event_alert_key, plan_events
 from app.olmoearth.client import (
@@ -28,8 +28,13 @@ from app.olmoearth.detection import (
     InvalidDetectionError,
     parse_change_date,
 )
-from app.olmoearth.imagery import select_thumbnail
-from app.olmoearth.ledger import AlertRecord, EventUpdate, Outbox, ThumbnailDelivery
+from app.olmoearth.imagery import outline_change, select_thumbnail
+from app.olmoearth.ledger import (
+    AlertRecord,
+    EventUpdate,
+    Outbox,
+    ThumbnailDelivery,
+)
 from app.services.activity_logger import LogLevel, log_action_activity
 from app.services.errors import (
     IntegrationConnectionError,
@@ -173,23 +178,28 @@ async def reset_monitor(
     return {
         "status": "reset",
         "forgotten": forgotten,
-        "next_step": "The monitor starts again from its settings on the next Submit LCC "
-        "Predictions run. The schedule counts from the first prediction date on or "
-        "after today, and every prediction is a new one.",
+        "next_step": "The monitor starts again from its settings. A monthly monitor "
+        "reads the newest land change run on the next Collect LCC Events run. A weekly "
+        "monitor submits on the next Submit LCC Predictions run; its schedule counts "
+        "from the first prediction date on or after today, and every prediction is a "
+        "new one.",
     }
 
 
-def detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
+def detection_from_feature(
+    feature: Feature, job: Job, start_properties: tuple[str, ...] = (CHANGE_DATE_PROPERTY,)
+) -> Optional[Detection]:
     """The detection a feature holds if the job monitors it, else None.
 
-    Raises InvalidDetectionError if a monitored feature has no usable date, ID or
-    geometry.
+    The change date is the first of ``start_properties`` the feature has. Raises
+    InvalidDetectionError if a monitored feature has no usable date, ID or geometry.
     """
-    props = feature.properties.model_properties()
-    change_type = props.get("post_change")
+    properties = feature.properties.dict(exclude_none=True)
+    change_type = properties.get("post_change")
     if change_type not in job.selected_types:
         return None
-    changed = parse_change_date(props.get(CHANGE_DATE_PROPERTY))
+    start = next((properties[name] for name in start_properties if name in properties), None)
+    changed = parse_change_date(start)
     if job.changes_since and changed < job.changes_since:
         return None
     if feature.id is None or feature.geometry is None:
@@ -201,7 +211,7 @@ def detection_from_feature(feature: Feature, job: Job) -> Optional[Detection]:
         geometry=feature.geometry.dict(exclude_none=True),
         change_type=change_type,
         changed_on=changed,
-        properties=feature.properties.dict(exclude_none=True),
+        properties=properties,
     )
 
 
@@ -233,6 +243,20 @@ def event_context(
     )
 
 
+
+def _service_is_failing(exc: Exception) -> bool:
+    """Whether the error says the service is failing, not one result.
+
+    Thumbnails may come from the same service, and trying them now would only
+    use up their attempts: a rejected token (401, 403), a rate limit (429), a
+    server error or no answer at all.
+    """
+    if isinstance(exc, IntegrationConnectionError):
+        return True
+    status = source_status_code(exc) or 0
+    return status in (401, 403, 429) or status >= 500
+
+
 class Monitor:
     def __init__(
         self,
@@ -257,9 +281,10 @@ class Monitor:
         # What OlmoEarth said about the active prediction when this run asked.
         self.olmoearth_status: Optional[str] = None
 
-    async def load(self):
+    async def _load_state(self, identity: dict) -> Optional[dict]:
+        """Read the saved state, or start a new one with this identity; return what
+        was saved."""
         raw = await self.store.get_state(self.integration_id, STATE_ACTION)
-        identity = monitor_identity(self.config, self.api.base_url)
         if raw:
             self.state = MonitorState.parse_obj(raw)
         else:
@@ -267,6 +292,11 @@ class Monitor:
                 identity=identity,
                 generation=await _generation(self.store, self.integration_id),
             )
+        return raw
+
+    async def load(self):
+        identity = monitor_identity(self.config, self.api.base_url)
+        raw = await self._load_state(identity)
         # Only the identity keys still pinned are compared; older state also pinned
         # the area and schedule, which can now change.
         changed = sorted(
@@ -597,17 +627,32 @@ class Monitor:
 
     async def _queue_thumbnails(self, events: list[dict], acknowledgements: list[dict]) -> None:
         """Queue a before and an after attachment for each event Gundi gave an ID."""
+        if not getattr(self.api, "has_token", True):
+            # Finding and rendering scenes needs an OlmoEarth token; a monthly monitor
+            # can run without one.
+            await log_action_activity(
+                self.integration_id, COLLECT_ACTION,
+                f"Satellite attachments skipped for {len(events)} event(s): no OlmoEarth "
+                "API token is set for this integration or the connector.",
+                level=LogLevel.WARNING,
+            )
+            return
         missing = 0
         for event, ack in zip(events, acknowledgements):
             event_id = acknowledged_id(ack)
             if not event_id:
                 missing += 1
                 continue
-            # Keep only what scene selection reads; the full event is already delivered.
+            # Keep only what scene selection and the file name read; the full event is
+            # already delivered.
             details = event["event_details"]
             source = {
                 "geometry": event.get("geometry"),
-                "event_details": {k: details[k] for k in ("ts_start", "ts_end") if k in details},
+                "event_details": {
+                    k: details[k]
+                    for k in ("ts_start", "ts_end", "change_outcome")
+                    if k in details
+                },
             }
             for side in ("before", "after"):
                 self.state.thumbnails.append(
@@ -798,7 +843,10 @@ class Monitor:
             box.updates.remove(update)
             await self.save()
         job.offset = box.next_offset
-        job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
+        # A job stopped while its page waited (one a monthly monitor took over from
+        # its tasked days) stays stopped.
+        if job.status in ACTIVE_JOB_STATUSES:
+            job.status = JobStatus.COMPLETE if box.complete else JobStatus.COLLECTING
         self.state.outbox = None
         await self.save()
         return created
@@ -819,9 +867,16 @@ class Monitor:
                     f"Could not update event {update.event_id} ({exc}); the next "
                     "collection tries again."
                 ) from exc
+            # The alert recorded the new detection when the update was planned. Forget
+            # it, so the next detection of the change updates the event again instead
+            # of matching what the event never received.
+            for alert in self.state.alerts.values():
+                if alert.gundi_event_id == update.event_id:
+                    alert.change_fingerprint = None
             await self._warn(
                 f"Could not update event {update.event_id} after {update.attempts} "
-                f"attempts ({exc}); it keeps its earlier details."
+                f"attempts ({exc}); it keeps its earlier details until the change is "
+                "found again."
             )
             return
         self.updated += 1
@@ -850,6 +905,10 @@ class Monitor:
         except Exception:
             logger.exception("Could not log: %s", message)
 
+    def _job_label(self, job: Job) -> str:
+        """What the job reads, as the activity log names it."""
+        return f"Prediction {job.prediction_id}"
+
     async def _stop_job(self, job: Job, status: JobStatus, error: str):
         job.status = status
         job.error = error
@@ -858,7 +917,7 @@ class Monitor:
         await log_action_activity(
             self.integration_id,
             COLLECT_ACTION,
-            f"Prediction {job.prediction_id} stopped ({status.value}): {error}",
+            f"{self._job_label(job)} stopped ({status.value}): {error}",
             level=LogLevel.WARNING,
             data={"job": job.name, "prediction_id": job.prediction_id, "status": status.value},
         )
@@ -977,15 +1036,26 @@ class Monitor:
             await self.save()
         return True
 
-    async def _collect_page(self, job: Job) -> list[dict]:
-        """Read, stage and deliver one page; return the events sent."""
+    def _event_context(self, job: Job) -> EventContext:
+        return event_context(job, self.config, self.integration_id, self.now, self.api.base_url)
+
+    def _detection(self, feature: Feature, job: Job) -> Optional[Detection]:
+        return detection_from_feature(feature, job)
+
+    async def _start_next_job(self) -> None:
+        """Start a job the monitor finds for itself. A tasked monitor's jobs come
+        from submit() instead."""
+
+    async def _read_page(self, job: Job) -> Optional[tuple[Iterable[Detection], int, bool]]:
+        """The detections of the job's next page, how many records the page read and
+        whether it was the last; None if the job stopped instead."""
         if job.offset >= RESULT_WINDOW:
             await self._stop_job(
                 job,
                 JobStatus.NEEDS_EXPORT,
                 "Result reaches the 10,000-feature search window; completeness requires an export or a smaller AOI.",
             )
-            return []
+            return None
         query = build_feature_query(self.config, job, job.offset)
         response = await self.api.search_features(job.result_id, query)
         if response.meta.total is not None and response.meta.total > RESULT_WINDOW:
@@ -994,17 +1064,24 @@ class Monitor:
                 JobStatus.NEEDS_EXPORT,
                 "Result exceeds the feature search window; use a smaller AOI or export.",
             )
-            return []
-        # A working copy: an invalid page leaves the committed alerts untouched.
-        alerts = {key: record.copy(deep=True) for key, record in self.state.alerts.items()}
-        context = event_context(
-            job, self.config, self.integration_id, self.now, self.api.base_url
-        )
+            return None
         detections = (
             detection
             for feature in response.records
-            if (detection := detection_from_feature(feature, job))
+            if (detection := self._detection(feature, job))
         )
+        # A short page proves exhaustion. ES totals can be lower bounds at 10,000.
+        return detections, len(response.records), len(response.records) < query.limit
+
+    async def _collect_page(self, job: Job) -> list[dict]:
+        """Read, stage and deliver one page; return the events sent."""
+        page = await self._read_page(job)
+        if page is None:
+            return []
+        detections, read, complete = page
+        # A working copy: an invalid page leaves the committed alerts untouched.
+        alerts = {key: record.copy(deep=True) for key, record in self.state.alerts.items()}
+        context = self._event_context(job)
         try:
             events, updates = plan_events(detections, context, alerts)
         except InvalidDetectionError as exc:
@@ -1019,9 +1096,8 @@ class Monitor:
             job_name=job.name,
             events=events,
             updates=updates,
-            next_offset=job.offset + len(response.records),
-            # A short page proves exhaustion. ES totals can be lower bounds at 10,000.
-            complete=len(response.records) < query.limit,
+            next_offset=job.offset + read,
+            complete=complete,
         )
         if events or updates:
             # Persist the payload before sending; a page with nothing to send is
@@ -1042,6 +1118,15 @@ class Monitor:
             )
             return
         data = await self.api.render_thumbnail(item.selection["query"])
+        try:
+            # Off the event loop: decoding and encoding the image is CPU work.
+            data = await asyncio.to_thread(
+                outline_change,
+                data, item.selection["query"]["bbox"], item.event["geometry"]["geometry"]
+            )
+        except Exception:
+            # The image is still evidence without its outline.
+            logger.exception("Could not outline the change on thumbnail %s", item.event_id)
         await self.sender.attach(item.event_id, item.selection["filename"], data)
 
     async def deliver_thumbnails(self) -> int:
@@ -1075,15 +1160,47 @@ class Monitor:
         await self.load()
         pending = self.state.outbox and self.state.outbox.job_name
         sent = list(await self.flush_outbox())
+        unstarted = None
+        try:
+            await self._start_next_job()
+        except (
+            IntegrationConfigurationError,
+            IntegrationBadResponseError,
+            IntegrationConnectionError,
+        ) as exc:
+            # Raised once the run has done what it can: a job already started is
+            # still read, and thumbnails of events already sent still go out.
+            if _service_is_failing(exc):
+                raise
+            unstarted = exc
         pages = 0
         # submit() never starts a prediction while another is active, so there is
         # at most one job to collect.
         job = next((j for j in self.state.jobs if j.status in ACTIVE_JOB_STATUSES), None)
-        if job and await self._ready_for_paging(job):
-            while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
-                sent += await self._collect_page(job)
-                pages += 1
-        thumbnails_tried = await self.deliver_thumbnails()
+        try:
+            if job and await self._ready_for_paging(job):
+                while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
+                    sent += await self._collect_page(job)
+                    pages += 1
+        except (
+            IntegrationConfigurationError,
+            IntegrationBadResponseError,
+            IntegrationConnectionError,
+        ) as exc:
+            # A result that could not be read, like a job that could not start, is
+            # raised after the thumbnails of events already sent have gone out.
+            if _service_is_failing(exc):
+                raise
+            unstarted = unstarted or exc
+        try:
+            thumbnails_tried = await self.deliver_thumbnails()
+        except Exception as exc:
+            # The error held back is the one to report: it stopped the reading.
+            if unstarted:
+                raise unstarted from exc
+            raise
+        if unstarted:
+            raise unstarted
         # A job the opening flush finished is no longer active, but this run worked on it.
         worked_on = job or next((j for j in self.state.jobs if j.name == pending), None)
         return {

@@ -1,12 +1,19 @@
 """The shared event builder and alert routing work from a Detection alone."""
 
 import ast
+from dataclasses import replace
 import datetime as dt
 from pathlib import Path
 
 import pytest
 
-from app.olmoearth.change_events import EventContext, build_event, event_id, event_update
+from app.olmoearth.change_events import (
+    EventContext,
+    build_event,
+    event_id,
+    event_update,
+    plan_events,
+)
 from app.olmoearth.detection import Detection, InvalidDetectionError
 from app.olmoearth.ledger import CREATE, UPDATE, AlertRecord, alert_key, route
 
@@ -140,3 +147,88 @@ def test_shared_code_does_not_import_monitor_code():
             assert not (
                 module == "app.actions" or module.startswith("app.actions.")
             ), path.name
+
+
+def land_change_context(run_id="run-1"):
+    return replace(
+        context(run_id, viewer_url="https://v.test/viewer/1"),
+        land_change_url="https://oe.test/land-change?run=r1",
+    )
+
+
+def test_land_change_link_opens_the_change_in_its_months():
+    details = build_event(detection(), land_change_context())["event_details"]
+    link = details["olmoearth_link"]
+    assert link.startswith(
+        "https://oe.test/land-change?run=r1&when=2026-09..2026-09&at=10.000"
+    )
+    # The page frames the change; the Land Change link wins over a viewer link.
+    assert "#15/10.000" in link and "viewer" not in link
+    assert "confidence" not in link
+    assert details["prediction_viewer_url"] == link
+
+
+@pytest.mark.parametrize("score, confidence", [(100, "&confidence=39"), (128, None), (0, "&confidence=0")])
+def test_land_change_link_shows_a_change_scored_below_the_default(score, confidence):
+    found = detection(ts_end="2026-11-02", change_score_max_num=score)
+    link = build_event(found, land_change_context())["event_details"]["olmoearth_link"]
+    assert "&when=2026-09..2026-11" in link
+    if confidence:
+        assert confidence + "&at=" in link
+    else:
+        assert "confidence" not in link
+
+
+def test_update_leaves_a_users_answer_alone():
+    alert = AlertRecord(
+        first_sent_at=NOW, last_run_id="run-1", gundi_event_id="g", external_event_id="x1"
+    )
+    details = event_update(build_event(detection(), context("run-2")), alert)["event_details"]
+    assert not any(name.startswith("oe_feedback") for name in details)
+
+
+def tile_detection(*sites, x=1.0):
+    geometry = {
+        "type": "Polygon",
+        "coordinates": [[[x, 1.0], [x + 0.01, 1.0], [x + 0.01, 1.01], [x, 1.01], [x, 1.0]]],
+    }
+    return Detection(
+        id=f"mining:{sites[0]}", geometry=geometry, change_type="mining",
+        changed_on=dt.date(2026, 3, 1), properties={"ts_start": "2026-03-01"}, sites=sites,
+    )
+
+
+def test_a_change_that_gains_a_site_keeps_its_event():
+    alerts = {}
+    (first,), _ = plan_events([tile_detection("tile:16-5-5")], context(), alerts)
+    assert first["event_details"]["site_id"] == "tile:16-5-5"
+    alerts["tile:16-5-5:mining"].gundi_event_id = "gundi-1"
+    # Next run it has grown west: a new first tile, and its outline (so the point
+    # inside it) has moved.
+    grown = tile_detection("tile:16-4-5", "tile:16-5-5", x=0.99)
+    events, (update,) = plan_events([grown], context("run-2"), alerts)
+    assert events == [] and update.event_id == "gundi-1"
+    assert update.changes["event_details"]["site_id"] == "tile:16-5-5"
+    assert list(alerts) == ["tile:16-5-5:mining"]
+
+
+def test_a_change_alerted_by_its_position_keeps_its_event():
+    # An event keyed before detections named their sites.
+    alerts = {}
+    plain = detection(geometry=tile_detection("tile:16-5-5").geometry)
+    (first,), _ = plan_events([plain], context(), alerts)
+    (key,) = alerts
+    alerts[key].gundi_event_id = "gundi-1"
+    events, updates = plan_events([tile_detection("tile:16-5-5")], context("run-2"), alerts)
+    assert events == [] and len(updates) == 1 and list(alerts) == [key]
+
+
+def test_a_geohash_cells_centre_is_inside_it():
+    from app.olmoearth.change_events import geohash, geohash_center
+
+    cell = geohash(-1.2345, 36.789, 7)
+    lon, lat = geohash_center(cell)
+    assert geohash(lat, lon, 7) == cell
+    assert abs(lat + 1.2345) < 0.002 and abs(lon - 36.789) < 0.002
+    with pytest.raises(ValueError):
+        geohash_center("not-one")

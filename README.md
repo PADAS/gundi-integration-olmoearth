@@ -13,14 +13,147 @@ The PR contains a backend connector; it does not deploy a website. Gundi's porta
 renders the registered action schemas as forms. See [local development](local/LOCAL_DEVELOPMENT.md#viewing-the-olmoearth-prototype)
 for API browsing, the services needed for the real form, and staging setup.
 
-## Configure the pilot
+## Monthly monitors (the only kind offered now)
+
+OlmoEarth runs its land change model over the whole world each month and publishes the
+map as a new run. A monthly monitor reads that run for its area and sends the changes it
+finds; it submits no prediction, so it needs no project or model.
+
+Monthly monitors read the global map from OlmoEarth's public CDN, at
+`https://data-cdn.olmoearth.allenai.org/land-change/`. OlmoEarth publishes one folder per
+monthly run, named by its date (`20261201/`). Each run holds the 10 m GeoZarr map and,
+built from it, Parquet counts of changed pixels per Web Mercator tile
+(`lcc_counts_v1/`, with a `manifest.json` written last). Other folders, such as model
+experiments, are left alone.
+
+On each Collect LCC Events run, a monthly monitor lists the folder and takes the newest
+dated run whose counts manifest is published (`app/olmoearth/land_change.py`). It keeps
+the runs it has read in its state, so a new run becomes a job once, after any run it is
+still reading. No token is needed to read the map, and no setting changes each month.
+
+The deployment can set these environment values (in Gundi's infra, never in this public
+repository):
+
+| Setting | What it is |
+| --- | --- |
+| `OLMOEARTH_API_TOKEN_FILE` | The path of a file holding the connector's own OlmoEarth API key. Monthly monitors use the key only to find and render satellite thumbnails, and fall back to the token saved in their Authenticate action when the connector has none. With neither, they still send events, without thumbnails. Every other action (listing projects and models, weekly monitors) uses only the integration's saved token, since this one is shared by every organization. The file is read each time the key is needed. |
+| `OLMOEARTH_API_TOKEN` | The same key, given directly, for running locally. Ignored when `OLMOEARTH_API_TOKEN_FILE` is set. |
+| `OLMOEARTH_API_TOKEN_ORIGINS` | The OlmoEarth origins the connector's own key may be sent to, comma-separated. Defaults to `https://olmoearth.allenai.org`. An integration's owner sets its base URL, so an integration pointed anywhere else needs a token of its own. |
+| `OLMOEARTH_LAND_CHANGE_URL` | Where the runs are published. Defaults to the CDN above. |
+| `OLMOEARTH_LAND_CHANGE_RUN` | Optional. A run (`YYYYMMDD`) to read instead of the newest, to hold monitors on one run or roll back. Unset, monitors follow the newest run. |
+
+In Gundi's deployment the key is the `olmoearth-api-token` secret in Secret Manager, mounted
+into the service as the file `OLMOEARTH_API_TOKEN_FILE` names. To replace it, add a new
+version to the secret in each environment's project. Nothing is redeployed or restarted:
+the next action that needs the key reads the new one.
+
+```bash
+read -rs TOKEN && printf %s "$TOKEN" | gcloud secrets versions add olmoearth-api-token --project <project> --data-file=-
+```
+
+A key file that is missing or empty stops the actions that need the key, with "The
+connector's own OlmoEarth API token could not be read"; the key in `OLMOEARTH_API_TOKEN`
+is not used in its place.
+
+A monthly monitor saved when monthly monitors submitted their own predictions carries on
+without a reset. On its first Collect LCC Events run it keeps its alerted changes, any page
+waiting to be delivered and queued thumbnails. A prediction it was still waiting for or
+reading is stopped and named in the activity log. Once nothing is waiting to be delivered,
+each change it alerted moves from its geohash cell and the tasked model's type name to the
+tile holding that cell and the global map's name (`mining` becomes
+`new_mining_or_quarry`), so the global map finding the change again updates its event
+rather than creating a second one.
+
+Listing the folder works because the CDN can read the whole bucket. If that ever stops,
+monitors report that no run is published, and `OLMOEARTH_LAND_CHANGE_RUN` keeps them going.
+
+The form asks only for the area, the change types, an optional cutoff date, thumbnails and
+the EarthRanger event type. Each month's map looks back over the same years, so a later run
+finds most changes again. A change it finds as it was sends nothing; one that differs (its
+dates, outline, pixel count or confidence) updates its first event. Submit LCC Predictions
+does nothing for a monthly monitor and logs nothing. Check Prediction Status names the
+newest run and how far the monitor has read it.
+
+### How changes are found
+
+A monitor reads the counts of the level-16 tiles (about 600 m across at the equator) that
+overlap its area, reading only the Parquet footers and row groups that hold them. It keeps
+pixels at least 50% confident (the Land Change page's default), of the selected change types
+(**Select all change types** reads every change the map holds, including ones the list does
+not name),
+starting on or after the cutoff date. Neighbouring tiles that saw the same change type
+become one detection:
+
+- **Outline:** its tiles, clipped to the area. Outlines are tile-sized; the GeoZarr map
+  could sharpen them to 10 m pixels later.
+- **Dates:** from the start of the earliest month a change started to the end of the latest
+  month one ended, capped at the run's last day of imagery. The counts give months for the
+  last 24 months and calendar years before that; an event says which in
+  `change_date_precision` (`month` or `year`). They are sent as `ts_start`/`ts_end`, so
+  the events look the same as a weekly monitor's.
+- **Details:** `post_change`, what it replaced (`pre_change`), `changed_pixels`, the area in
+  km², the highest confidence bucket and the run it came from.
+
+Change types saved before the global map's names map onto them: `mining` is
+`new_mining_or_quarry`, `new_crop_field` is `new_agriculture`, and `water_expand` is
+`land_to_water`.
+
+Each event's OlmoEarth Link (`olmoearth_link`) opens the change on Studio's Land Change
+page, in the run it was found in: `land-change?run=<run>&when=<first month>..<last
+month>&at=<lon>,<lat>#15/<lat>/<lon>`. `at` opens the change's details, where Studio also
+asks for feedback, but only for a change the page's filters show, so the link always sets
+`when` and lowers `confidence` for a change scored below the page's default of 50%. An
+update points the link at the newer run.
+
+## Feedback from EarthRanger
+
+EarthRanger users answer "Is this detection correct?" on an event. For now the answers stay
+in EarthRanger, and EarthRanger hands them over each month as an export of the answered
+events. The connector sends no feedback itself.
+
+The answer is kept in three fields of the event's form, which have to be added to the
+event type in EarthRanger's form builder:
+
+| Field | Values |
+| --- | --- |
+| `oe_feedback_correct` | Yes, Partly or No |
+| `oe_feedback_issues` | Any of: No change occurred, Incorrect change type, Incorrect land cover, Incorrect dates |
+| `oe_feedback_comment` | Free text |
+
+What the export needs, per answered event of the monitor's event type: the event's ID and
+last update time, its `event_details` (which hold `prediction_id`, `prediction_result_id`,
+`feature_id`, `external_event_id` and the three answers), and its polygon or location. JSON
+from EarthRanger's events API is easiest to read.
+
+The connector never sends the three fields, so an update to an event leaves the user's
+answer as it is. An event is updated only when a later month's detection of its change
+differs, so an answer is read beside the change it judged, or the same change grown. This
+relies on Gundi and EarthRanger merging an update into the event's details rather than
+replacing them; if they replace them, an update would drop the answer.
+
+`app/olmoearth/feedback.py` turns one exported event into OlmoEarth prediction feedback in
+the format Studio's Land Change page saves: a rating (Yes 1, Partly 0, No -1) and a comment
+whose first lines are the "what's wrong" options picked, followed by the user's comment
+(marked "From EarthRanger"). `OlmoEarthClient.create_feedback` saves it. A script to load a
+monthly export is still to be written; the token it uses must not be read-only, and the
+feedback is saved under that token's OlmoEarth user.
+
+## Weekly monitors (paused)
+
+Weekly monitors submit their own ("tasked") predictions. They are hidden from the form for
+now, not removed: `WEEKLY_MONITORS_ENABLED` in `app/actions/configurations.py` brings back
+the frequency, project, model, schedule and imagery-lag settings. A monitor saved with
+`cadence: weekly` still runs as before. The rest of this section, and most of this README,
+describes them.
+
+## Configure a weekly monitor
 
 The Gundi action schemas generate the form. Use the integration's base URL for the
 OlmoEarth environment and configure its Authenticate action with the API token.
 [Placeholder examples](examples/README.md) cover both settings and the separate
 Gundi runner credentials.
 
-1. Save **Collect LCC Events** (`pull_events`) using `examples/lcc-monitor.json` as a
+1. Save **Collect LCC Events** (`pull_events`) using `examples/lcc-monitor-weekly.json` as a
    starting point. Every ID and the small example polygon are placeholders. Replace the
    project/model, area and date-property name through the form. Project and
    model are UUIDs (as in their Studio URLs). Portals with reference-data support offer
@@ -192,7 +325,9 @@ An update refreshes the change window, form fields, prediction IDs, viewer link
 (`olmoearth_link`, the form's OlmoEarth Link field, and `prediction_viewer_url`) and
 `last_seen_at`. It sends the whole details dict, with `external_event_id` and
 `first_discovered_at` from the first detection, so it is correct whether the destination
-merges or replaces details. Gundi updates event details only, so the polygon, title and
+merges or replaces details. Only a detection that differs from the one the event shows
+updates it: OlmoEarth's provenance fields (`oe_*`, which name the result) are not compared,
+so a run that finds the same change again sends nothing. Gundi updates event details only, so the polygon, title and
 event date stay as first sent. Updates are silent: they do not reopen an event a ranger
 resolved. When one prediction splits a change into several polygons in one cell, the event
 shows the first polygon only. If Gundi rejects that polygon's new event, the change's other
@@ -326,9 +461,11 @@ action in the Gundi environment, or this connector says so and runs nothing.
 ## Code layout
 
 Code every kind of monitor shares lives in `app/olmoearth/` and must not import from
-`app/actions/`. Code for one kind of monitor lives in `app/actions/`. Only tasked
-(prediction-per-slot) monitors exist today; a global monitor reading OlmoEarth's monthly
-change map will sit beside them, and the two may later become separate connectors.
+`app/actions/`. Code for one kind of monitor lives in `app/actions/`. Monthly monitors read
+OlmoEarth's global change map (`global_monitor.py`); weekly ones submit predictions
+(`tasked_monitor.py`). The global monitor is a subclass of the tasked one: it starts its
+own jobs, one per land change run, and builds their detections from the run's counts
+(`app/olmoearth/land_change.py`); everything else is shared.
 
 - `app/routers/actions.py`: shared HTTP routes for executing Gundi actions.
 - `app/actions/configurations.py`: partner form settings and validation.
@@ -336,6 +473,9 @@ change map will sit beside them, and the two may later become separate connector
 - `app/actions/tasked_monitor.py`: submission, collection, pagination and delivery recovery;
   turns features-search polygons into detections.
 - `app/actions/tasked_state.py`: the tasked monitor's ledger (jobs, schedule) and identity.
+- `app/actions/global_monitor.py`: the monthly monitor; turns global map polygons into
+  detections.
+- `app/olmoearth/feedback.py`: an EarthRanger event's answer as OlmoEarth prediction feedback.
 - `app/olmoearth/client.py`: OlmoEarth HTTP requests and API payload schemas.
 - `app/olmoearth/detection.py`: the `Detection` every source produces, and date parsing.
 - `app/olmoearth/change_events.py`: site IDs and the EarthRanger event payload.

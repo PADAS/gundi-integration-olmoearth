@@ -224,25 +224,28 @@ class OlmoEarthClient:
         api_token: str,
         timeout: httpx.Timeout = DEFAULT_TIMEOUT,
         transport: Optional[httpx.AsyncBaseTransport] = None,
+        allow_no_token: bool = False,
     ):
         if not base_url:
             raise IntegrationConfigurationError(
                 "No base URL is set for this integration; set the site URL to the "
                 "OlmoEarth API root."
             )
-        if not api_token:
+        if not api_token and not allow_no_token:
             raise IntegrationConfigurationError(
                 "No API token is configured; run the Authenticate action first."
             )
         self.base_url = base_url.rstrip("/")
+        # False for a monthly monitor without a token: it reads the public land
+        # change map, and every OlmoEarth API call is refused (_request).
+        self.has_token = bool(api_token)
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if api_token:
+            headers["Authorization"] = f"Bearer {api_token}"
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout,
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-                "Authorization": f"Bearer {api_token}",
-            },
+            headers=headers,
             # Tests inject an httpx.MockTransport here; production passes none
             # and httpx builds its own.
             transport=transport,
@@ -261,6 +264,10 @@ class OlmoEarthClient:
     async def _request(
         self, method: str, path: str, body: Optional[dict] = None, attempts: int = 3
     ) -> dict:
+        if not self.has_token:
+            raise IntegrationConfigurationError(
+                "No OlmoEarth API token is set for this integration or the connector."
+            )
         async for attempt in stamina.retry_context(
             on=is_transient,
             attempts=attempts,
@@ -412,6 +419,23 @@ class OlmoEarthClient:
         path = f"/api/v1/models/{model_id}"
         return self._one(
             ModelResponse, await self._request("GET", path, attempts=attempts), path
+        )
+
+    FEEDBACK_PATH = "/api/v1/prediction-feedback"
+
+    async def create_feedback(self, body: dict) -> str:
+        """Save feedback on a prediction; return its ID. Never retried: a lost answer
+        would save it twice."""
+        payload = await self._request("POST", self.FEEDBACK_PATH, body, attempts=1)
+        return self._one(NamedRecordResponse, payload, self.FEEDBACK_PATH).id
+
+    async def update_feedback(self, feedback_id: str, body: dict) -> None:
+        """Replace saved feedback. Its prediction cannot change, so it is not sent."""
+        update = {key: value for key, value in body.items() if key != "prediction_id"}
+        path = f"{self.FEEDBACK_PATH}/{feedback_id}"
+        _single_record(
+            await self._request("PUT", path, update),
+            "OlmoEarth did not return the updated feedback.",
         )
 
     async def search_features(

@@ -4,7 +4,7 @@ Enable **Attach before and after satellite thumbnails** in Collect LCC Events be
 submitting a new prediction. The setting is saved with each prediction; existing jobs
 and events are not backfilled. It is off by default.
 
-The connector uses the integration's Studio token to search Sentinel-2 L2A scenes
+The connector uses its OlmoEarth token to search Sentinel-2 L2A scenes
 and render 512-pixel-wide true-color PNGs through Studio's datasets-imagery proxy.
 It selects the nearest available scene strictly before the estimated change start
 and strictly after the estimated change end, within 90 days, never beyond today.
@@ -13,10 +13,14 @@ eligible. A roughly 1 km minimum extent provides context. No eligible scene mean
 that side is skipped with an activity-log warning. Scene-level cloud cover does not
 guarantee clear pixels at the event.
 
-Images are named `before-YYYY-MM-DD-sentinel2.png` and
-`after-YYYY-MM-DD-sentinel2.png` using acquisition dates. These are contextual
-observations, not a claim that they were the model's exact input images. The images
-do not include polygon overlays.
+Images are named for their side, the change and the acquisition date, as in
+`Before - new building - Sentinel-2 - 30 Jul 2026.png`. These are contextual
+observations, not a claim that they were the model's exact input images.
+
+Each image has the change's polygon drawn on it as a thin yellow outline, with no fill,
+so the change itself stays visible. OlmoEarth renders imagery without overlays, so the
+connector draws the outline (with Pillow) before attaching the image. An image that
+cannot be outlined is attached as rendered, with an error in the runner's log.
 
 After Gundi acknowledges events, the connector saves attachment jobs using the
 returned `object_id` and advances the event outbox. Each collection processes up to

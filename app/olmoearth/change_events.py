@@ -8,6 +8,8 @@ The payload is the contract with EarthRanger: every kind of monitor builds its
 events here, so they cannot drift apart.
 """
 
+import hashlib
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from typing import Iterable, Optional
@@ -25,7 +27,9 @@ from .ledger import CREATE, UPDATE, AlertRecord, EventUpdate, alert_key, route
 # site_id is "gh7:" plus the 7-character geohash (a cell about 150 m across) of a
 # point inside the polygon. A site that drifts or grows across a cell edge gets a
 # second ID and is reported as new. A stand-in until OlmoEarth assigns its own site
-# or track IDs; the scheme prefix keeps the two kinds of ID from colliding.
+# or track IDs; the scheme prefix keeps the kinds of ID from colliding. A detection
+# that names its own sites (Detection.sites) is keyed to one of those instead: see
+# site_of.
 SITE_PRECISION = 7
 
 # How precise the LCC model's change dates are. A property of the model, not a
@@ -47,6 +51,12 @@ FORM_FIELDS = {
     "oe_prediction_result_file_id": "oe_prediction_result_file_id",
 }
 
+# The form's feedback fields, which EarthRanger users fill in (feedback.py reads them).
+# The connector never sends them, so an update leaves a user's answer in place.
+FEEDBACK_CORRECT_FIELD = "oe_feedback_correct"
+FEEDBACK_ISSUES_FIELD = "oe_feedback_issues"
+FEEDBACK_COMMENT_FIELD = "oe_feedback_comment"
+
 _GEOHASH_ALPHABET = "0123456789bcdefghjkmnpqrstuvwxyz"
 
 
@@ -67,6 +77,10 @@ class EventContext:
     # A viewer link without the map position, which each event appends; None when
     # the run has no viewer.
     viewer_url: Optional[str] = None
+    # Studio's Land Change page showing the run's result, without the change's dates
+    # and position, which each event adds (land_change_link). Used in place of
+    # viewer_url when set.
+    land_change_url: Optional[str] = None
 
 
 def _utc_midnight(day: date) -> str:
@@ -77,10 +91,33 @@ def form_fields(detection: Detection) -> dict:
     """The EarthRanger form's fields for one detection; absent properties are left out."""
     raw = detection.properties
     fields = {key: raw[name] for key, name in FORM_FIELDS.items() if name in raw}
-    fields[FORM_START_TIME] =_utc_midnight(detection.changed_on)
-    if CHANGE_END_PROPERTY in raw:
-        fields[FORM_END_TIME] = _utc_midnight(parse_change_date(raw[CHANGE_END_PROPERTY]))
+    fields[FORM_START_TIME] = _utc_midnight(detection.changed_on)
+    end = _change_end(detection)
+    if end:
+        fields[FORM_END_TIME] = _utc_midnight(end)
     return fields
+
+
+def _change_end(detection: Detection) -> Optional[date]:
+    raw = detection.properties
+    return parse_change_date(raw[CHANGE_END_PROPERTY]) if CHANGE_END_PROPERTY in raw else None
+
+
+def geohash_center(code: str) -> tuple[float, float]:
+    """The longitude and latitude at the middle of a geohash cell."""
+    lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
+    even = True
+    for char in code:
+        bits = _GEOHASH_ALPHABET.index(char)
+        for shift in range(4, -1, -1):
+            span = lon_range if even else lat_range
+            middle = (span[0] + span[1]) / 2
+            if bits >> shift & 1:
+                span[0] = middle
+            else:
+                span[1] = middle
+            even = not even
+    return (lon_range[0] + lon_range[1]) / 2, (lat_range[0] + lat_range[1]) / 2
 
 
 def geohash(lat: float, lon: float, precision: int) -> str:
@@ -104,13 +141,79 @@ def geohash(lat: float, lon: float, precision: int) -> str:
     return "".join(out)
 
 
+# The Land Change page's default minimum confidence, in percent. A change below it is
+# hidden there, and the page's ``at`` selects only a change it shows.
+LAND_CHANGE_DEFAULT_CONFIDENCE = 50
+# How the global map scores a change: change_score_max_num runs from 0 to 255.
+CHANGE_SCORE_PROPERTY = "change_score_max_num"
+CHANGE_SCORE_MAX = 255
+
+
+def _month(day: date) -> str:
+    return day.isoformat()[:7]
+
+
+def land_change_link(page_url: str, detection: Detection, lon: float, lat: float) -> str:
+    """The Land Change page, opened on this change.
+
+    ``at`` opens the change's details, which is also where its feedback is given, but
+    only for a change the page's filters show: ``when`` covers the change's months
+    (the page shows only the latest month otherwise), and ``confidence`` is lowered
+    for a change scored below the page's default.
+    """
+    first = detection.changed_on
+    last = max(first, _change_end(detection) or first)
+    params = [f"when={_month(first)}..{_month(last)}"]
+    score = detection.properties.get(CHANGE_SCORE_PROPERTY)
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        percent = int(100 * score / CHANGE_SCORE_MAX)
+        if percent < LAND_CHANGE_DEFAULT_CONFIDENCE:
+            params.append(f"confidence={max(percent, 0)}")
+    params.append(f"at={lon:.6f},{lat:.6f}")
+    separator = "&" if "?" in page_url else "?"
+    return f"{page_url}{separator}{'&'.join(params)}#15/{lat:.6f}/{lon:.6f}"
+
+
+def change_fingerprint(detection: Detection) -> str:
+    """What the detection says about its change: its type, dates, polygon and the
+    model's properties, without OlmoEarth's provenance (``oe_`` fields), which name
+    the result it was read from and so differ every run."""
+    content = {
+        "change_type": detection.change_type,
+        "changed_on": detection.changed_on.isoformat(),
+        "geometry": detection.geometry,
+        "properties": detection.model_properties(),
+    }
+    return hashlib.sha256(json.dumps(content, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def event_id(integration_id: str, result_id: str, detection_id: str) -> str:
     """The stable Gundi external ID for one detection in one result."""
     return str(uuid5(NAMESPACE_URL, f"{integration_id}:{result_id}:{detection_id}"))
 
 
-def build_event(detection: Detection, context: EventContext) -> dict:
-    """Build the Gundi event for one monitored detection.
+def site_of(detection: Detection, position_site: str, alerts: dict[str, AlertRecord]) -> str:
+    """The site a detection's change is keyed to.
+
+    A detection that names its sites covers several (the global map's tiles), and
+    its position moves when it gains one. So it is keyed to a site already alerted
+    for its change type, which keeps a grown change on its first event, and else to
+    its first. Its position is tried last, for events keyed before sites were named.
+    A change whose keyed site drops out of it is reported as new.
+    """
+    if not detection.sites:
+        return position_site
+    for site in (*detection.sites, position_site):
+        if alert_key(site, detection.change_type) in alerts:
+            return site
+    return detection.sites[0]
+
+
+def build_event(
+    detection: Detection, context: EventContext, alerts: Optional[dict[str, AlertRecord]] = None
+) -> dict:
+    """Build the Gundi event for one monitored detection. ``alerts`` are the changes
+    already alerted, which decide the site of a detection that covers several.
 
     Performs no persistence or network operations.
     """
@@ -121,8 +224,15 @@ def build_event(detection: Detection, context: EventContext) -> dict:
             f"Detection {detection.id} geometry is not a valid regional polygon."
         ) from exc
     point = geom.representative_point()
-    site = f"gh{SITE_PRECISION}:{geohash(point.y, point.x, SITE_PRECISION)}"
-    props = detection.model_properties()
+    site = site_of(
+        detection, f"gh{SITE_PRECISION}:{geohash(point.y, point.x, SITE_PRECISION)}", alerts or {}
+    )
+    # The form's fields are text, so a list (the global map's pre_change lists all a
+    # change lost) arrives as one.
+    props = {
+        name: ", ".join(map(str, value)) if isinstance(value, list) else value
+        for name, value in detection.model_properties().items()
+    }
     props.update(
         {
             "prediction_id": context.run_id,
@@ -135,7 +245,11 @@ def build_event(detection: Detection, context: EventContext) -> dict:
             "first_discovered_at": context.now.isoformat(),
             "last_seen_at": context.now.isoformat(),
             "estimated_change_date": detection.changed_on.isoformat(),
-            "change_date_precision": CHANGE_DATE_PRECISION,
+            # The model's, unless the detection knows better (the global map's older
+            # changes are dated only to the year).
+            "change_date_precision": detection.properties.get(
+                "change_date_precision", CHANGE_DATE_PRECISION
+            ),
             "prediction_reference_time": context.reference_time,
             "site_id": site,
             **form_fields(detection),
@@ -143,8 +257,12 @@ def build_event(detection: Detection, context: EventContext) -> dict:
             "change_outcome": detection.change_type,
         }
     )
-    if context.viewer_url:
+    link = None
+    if context.land_change_url:
+        link = land_change_link(context.land_change_url, detection, point.x, point.y)
+    elif context.viewer_url:
         link = f"{context.viewer_url}#13.95/{point.y:.6f}/{point.x:.6f}"
+    if link:
         # The default event type's form shows olmoearth_link; forms set up before it
         # map prediction_viewer_url.
         props[VIEWER_LINK_FIELD] = props["prediction_viewer_url"] = link
@@ -183,6 +301,10 @@ def event_update(event: dict, alert: AlertRecord) -> dict:
     # The form's link field is a string, so it is cleared to its default, "".
     details.setdefault(VIEWER_LINK_FIELD, "")
     details.setdefault("prediction_viewer_url", None)
+    # A user's answer (the FEEDBACK_* fields) is left as it is: EarthRanger keeps the
+    # answers and hands them over monthly, and one cleared here would be lost. Only
+    # a detection that differs updates the event (ledger.route), so an answer is
+    # read beside the change it judged, or the same change grown.
     return {"event_details": details}
 
 
@@ -195,10 +317,17 @@ def plan_events(
     """
     events, updates = [], []
     for detection in detections:
-        event = build_event(detection, context)
+        event = build_event(detection, context, alerts)
         details = event["event_details"]
         key = alert_key(details["site_id"], detection.change_type)
-        action = route(alerts, key, context.run_id, context.now, details["external_event_id"])
+        action = route(
+            alerts,
+            key,
+            context.run_id,
+            context.now,
+            details["external_event_id"],
+            change_fingerprint(detection),
+        )
         if action == CREATE:
             events.append(event)
         elif action == UPDATE:
