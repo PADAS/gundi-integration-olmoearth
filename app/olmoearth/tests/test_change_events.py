@@ -221,3 +221,14 @@ def test_a_change_alerted_by_its_position_keeps_its_event():
     alerts[key].gundi_event_id = "gundi-1"
     events, updates = plan_events([tile_detection("tile:16-5-5")], context("run-2"), alerts)
     assert events == [] and len(updates) == 1 and list(alerts) == [key]
+
+
+def test_a_geohash_cells_centre_is_inside_it():
+    from app.olmoearth.change_events import geohash, geohash_center
+
+    cell = geohash(-1.2345, 36.789, 7)
+    lon, lat = geohash_center(cell)
+    assert geohash(lat, lon, 7) == cell
+    assert abs(lat + 1.2345) < 0.002 and abs(lon - 36.789) < 0.002
+    with pytest.raises(ValueError):
+        geohash_center("not-one")

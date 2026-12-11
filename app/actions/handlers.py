@@ -61,10 +61,14 @@ def get_monitor_config(integration) -> PullEventsConfig:
 
 def _origin(url: Optional[str]) -> Optional[str]:
     """A URL's scheme, host and port, lowercased; None for one without a host."""
-    parts = urlsplit((url or "").strip())
+    try:
+        parts = urlsplit((url or "").strip())
+        port = f":{parts.port}" if parts.port else ""
+    except ValueError:
+        # A port that is not a number, or brackets that do not close.
+        return None
     if not parts.scheme or not parts.hostname:
         return None
-    port = f":{parts.port}" if parts.port else ""
     return f"{parts.scheme.lower()}://{parts.hostname.lower()}{port}"
 
 
@@ -182,6 +186,11 @@ def monitor_for(integration_id: str, config: PullEventsConfig, api) -> Monitor:
 async def action_auth(integration, action_config: AuthenticateConfig) -> dict:
     async with client_for(integration, action_config) as api:
         total = await api.verify_token()
+    own = action_config.api_token
+    if own is None or not own.get_secret_value():
+        # The connector's own token was checked. What its account can see is not
+        # this integration's to know.
+        return {"valid_credentials": True}
     return {"valid_credentials": True, "predictions_visible": total}
 
 

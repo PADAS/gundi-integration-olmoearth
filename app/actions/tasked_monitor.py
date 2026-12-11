@@ -891,6 +891,10 @@ class Monitor:
         except Exception:
             logger.exception("Could not log: %s", message)
 
+    def _job_label(self, job: Job) -> str:
+        """What the job reads, as the activity log names it."""
+        return f"Prediction {job.prediction_id}"
+
     async def _stop_job(self, job: Job, status: JobStatus, error: str):
         job.status = status
         job.error = error
@@ -899,7 +903,7 @@ class Monitor:
         await log_action_activity(
             self.integration_id,
             COLLECT_ACTION,
-            f"Prediction {job.prediction_id} stopped ({status.value}): {error}",
+            f"{self._job_label(job)} stopped ({status.value}): {error}",
             level=LogLevel.WARNING,
             data={"job": job.name, "prediction_id": job.prediction_id, "status": status.value},
         )
@@ -1157,11 +1161,30 @@ class Monitor:
         # submit() never starts a prediction while another is active, so there is
         # at most one job to collect.
         job = next((j for j in self.state.jobs if j.status in ACTIVE_JOB_STATUSES), None)
-        if job and await self._ready_for_paging(job):
-            while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
-                sent += await self._collect_page(job)
-                pages += 1
-        thumbnails_tried = await self.deliver_thumbnails()
+        try:
+            if job and await self._ready_for_paging(job):
+                while pages < PAGES_PER_POLL and job.status == JobStatus.COLLECTING:
+                    sent += await self._collect_page(job)
+                    pages += 1
+        except (
+            IntegrationConfigurationError,
+            IntegrationBadResponseError,
+            IntegrationConnectionError,
+        ) as exc:
+            # A result that could not be read, like a job that could not start, is
+            # raised after the thumbnails of events already sent have gone out.
+            # Unless the service is failing: thumbnails may come from the same one,
+            # and trying them now would only use up their attempts.
+            if isinstance(exc, IntegrationConnectionError) or (exc.status_code or 0) >= 500:
+                raise
+            unstarted = unstarted or exc
+        try:
+            thumbnails_tried = await self.deliver_thumbnails()
+        except Exception as exc:
+            # The error held back is the one to report: it stopped the reading.
+            if unstarted:
+                raise unstarted from exc
+            raise
         if unstarted:
             raise unstarted
         # A job the opening flush finished is no longer active, but this run worked on it.

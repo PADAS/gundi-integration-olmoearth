@@ -667,6 +667,142 @@ def test_an_unreadable_token_file_does_not_run_a_monthly_monitor_without_a_token
         handlers.client_for(integration_at(), reads_global_map=True)
 
 
+def rekeyed(alerts):
+    from app.actions.tasked_state import MonitorState
+
+    monitor = GlobalMonitor("integration-1", None, None, None, None, NOW)
+    monitor.state = MonitorState(identity={}, alerts=alerts)
+    monitor._rekey_position_alerts()
+    return monitor.state.alerts
+
+
+def old_alert(event_id="er-1"):
+    return {"first_sent_at": NOW.isoformat(), "last_run_id": "p", "gundi_event_id": event_id}
+
+
+def geohash_in_one_tile():
+    from app.olmoearth.change_events import geohash
+
+    return geohash(10.405, 10.505, 7)
+
+
+def test_alerts_that_cannot_move_stay_as_they_are():
+    cell = geohash_in_one_tile()
+    tile = land_change.tile_site_at(10.505, 10.405)
+    alerts = rekeyed({
+        "gh7:not-one:mining": old_alert("er-odd"),
+        f"{tile}:new_road": old_alert("er-there"),
+        f"gh7:{cell}:new_road": old_alert("er-late"),
+    })
+    assert {key: record.gundi_event_id for key, record in alerts.items()} == {
+        "gh7:not-one:mining": "er-odd",
+        f"{tile}:new_road": "er-there",
+        f"gh7:{cell}:new_road": "er-late",
+    }
+
+
+HOURS = dt.timedelta(hours=1)
+
+
+async def start_reading(config, api, store, cdn):
+    """A run read part of the way: one page of three detections is sent."""
+    cdn.detections[RUN] = [detection("a"), detection("b", x=10.7), detection("c", x=10.9)]
+    await make_monitor(config, api, store).collect()
+
+
+def unreadable(error):
+    async def read_detections(base_url, run, *args):
+        raise error
+
+    return read_detections
+
+
+GONE = IntegrationBadResponseError("Could not read a counts file (404).", status_code=404)
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_cannot_be_read_is_reported_each_time(config, api, store, cdn, monkeypatch):
+    await start_reading(config, api, store, cdn)
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE))
+    # Whether it is put right, or the monitor is reset to move on, is for a person
+    # to decide: the job stays as it is.
+    for hours in (0, 4, 48):
+        with pytest.raises(IntegrationBadResponseError, match="404"):
+            await make_monitor(config, api, store, NOW + hours * HOURS).collect()
+    (job,) = store_jobs(store)
+    assert job.status == "collecting" and job.offset == 2
+    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
+    result = await make_monitor(config, api, store, NOW + 52 * HOURS).collect()
+    assert result["events_sent"] == 1 and result["job"]["status"] == "complete"
+
+
+def test_a_stopped_monthly_job_is_named_as_a_run(config, api, store):
+    job = SimpleNamespace(result_id=RUN, prediction_id=RUN)
+    assert make_monitor(config, api, store)._job_label(job) == f"Land change run {RUN}"
+    assert Monitor._job_label(make_monitor(config, api, store), job) == f"Prediction {RUN}"
+
+
+@pytest.mark.asyncio
+async def test_a_read_error_is_reported_even_if_thumbnails_fail_too(config, api, store, cdn, monkeypatch):
+    await start_reading(config, api, store, cdn)
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE))
+    monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(side_effect=RuntimeError("state store down"))
+    with pytest.raises(IntegrationBadResponseError, match="404"):
+        await monitor.collect()
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_run_still_sends_waiting_thumbnails(config, api, store, cdn, monkeypatch):
+    await start_reading(config, api, store, cdn)
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE))
+    monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(return_value=0)
+    with pytest.raises(IntegrationBadResponseError, match="404"):
+        await monitor.collect()
+    monitor.deliver_thumbnails.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_run_the_cdn_fails_to_serve_is_tried_again(config, api, store, cdn, monkeypatch):
+    async def failing(base_url, run, *args):
+        raise IntegrationBadResponseError("Could not read a counts file (503).", status_code=503)
+
+    monkeypatch.setattr(land_change, "read_detections", failing)
+    monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(return_value=0)
+    with pytest.raises(IntegrationBadResponseError, match="503"):
+        await monitor.collect()
+    assert monitor.state.jobs[0].status == "collecting"
+    # A failing service is not asked for thumbnails too.
+    monitor.deliver_thumbnails.assert_not_awaited()
+
+
+def store_jobs(store):
+    from app.actions.tasked_state import MonitorState
+
+    return MonitorState.parse_obj(store.value).jobs
+
+
+@pytest.mark.parametrize("base_url", ["https://olmoearth.allenai.org:abc", "https://[::1"])
+def test_a_malformed_base_url_gets_no_deployment_token(deployment, base_url):
+    assert handlers.deployment_token(base_url) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("token, shown", [(None, False), ("own", True)])
+async def test_authenticate_counts_predictions_only_for_the_integrations_own_token(
+    deployment, monkeypatch, token, shown
+):
+    api = AsyncMock()
+    api.__aenter__.return_value = api
+    api.verify_token.return_value = 7
+    monkeypatch.setattr(handlers, "client_for", lambda *args, **kwargs: api)
+    result = await handlers.action_auth(integration_at(), AuthenticateConfig(api_token=token))
+    assert result["valid_credentials"] is True
+    assert ("predictions_visible" in result) is shown
+
+
 @pytest.mark.asyncio
 async def test_an_event_dated_to_the_year_says_so(config, api, store, cdn):
     older = detection(start="2022-01-01")

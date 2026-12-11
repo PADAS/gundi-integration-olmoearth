@@ -32,6 +32,7 @@ from app.services.errors import (
     IntegrationBadResponseError,
     IntegrationConfigurationError,
     IntegrationConnectionError,
+    IntegrationError,
 )
 
 from .detection import CHANGE_DATE_PROPERTY, CHANGE_END_PROPERTY, Detection
@@ -258,6 +259,63 @@ async def list_run_ids(http: httpx.AsyncClient, base_url: str) -> list[str]:
             return sorted(set(ids), reverse=True)
 
 
+def _is_count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _band_levels(band) -> Optional[tuple[int, int]]:
+    """A band's first and last level, or None for a band that does not say."""
+    levels = band.get("levels") if isinstance(band, dict) else None
+    if (
+        isinstance(levels, (list, tuple))
+        and len(levels) == 2
+        and all(_is_count(level) and level <= MAX_LEVEL for level in levels)
+        and levels[0] <= levels[1]
+    ):
+        return levels[0], levels[1]
+    return None
+
+
+def _band_at(manifest: dict, level: int) -> Optional[dict]:
+    """The band holding ``level``'s counts. A band whose levels cannot be read is
+    passed by: it may hold levels monitors never read."""
+    for band in manifest.get("bands", []):
+        levels = _band_levels(band)
+        if levels and levels[0] <= level <= levels[1]:
+            return band
+    return None
+
+
+def _check_manifest(manifest) -> None:
+    """Raise for a manifest that does not say where the counts monitors read are
+    (those at DETECTION_LEVEL), as far as counts_file, read_counts and
+    detections_from_counts read it. Other bands are not checked: a fault in one
+    costs monitors nothing."""
+    if not isinstance(manifest, dict):
+        raise TypeError("it is not an object")
+    if not isinstance(manifest.get("bands"), list) or not isinstance(manifest.get("sizes"), dict):
+        raise TypeError("it does not list its counts files")
+    band = _band_at(manifest, DETECTION_LEVEL)
+    if band is None:
+        raise ValueError(f"it has no counts at level {DETECTION_LEVEL}")
+    partition = band.get("partition_level")
+    # A file holds the tiles under one tile at the partition level, so that level is
+    # no finer than the band's own.
+    if partition is not None and not (_is_count(partition) and partition <= _band_levels(band)[0]):
+        raise TypeError("a band's partition level is not a level above its own")
+    files = band["files"]
+    if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
+        raise TypeError("a band's files are not a list of names")
+    if not files:
+        raise ValueError(f"it names no counts files at level {DETECTION_LEVEL}")
+    for name in files:
+        if not _is_count(manifest["sizes"][name]):
+            raise TypeError(f"the size of {name} is not a number")
+    pixel_area = manifest.get("pixel_area_sq_m", 100.0)
+    if isinstance(pixel_area, bool) or not isinstance(pixel_area, (int, float)) or pixel_area <= 0:
+        raise TypeError("its pixel area is not a number")
+
+
 async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Optional[LandChangeRun]:
     """The run in folder ``run_id``, or None while its counts are not published."""
     response = await _get(http, f"{base_url}/{run_id}/{MANIFEST}")
@@ -271,18 +329,14 @@ async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Option
         raise IntegrationBadResponseError(
             f"Land change run {run_id} has a manifest that cannot be read ({exc!r})."
         ) from exc
-    bands, sizes = manifest.get("bands"), manifest.get("sizes")
-    if not (
-        isinstance(bands, list)
-        and bands
-        and all(isinstance(b, dict) and "levels" in b and "files" in b for b in bands)
-        and isinstance(sizes, dict)
-    ):
+    try:
+        _check_manifest(manifest)
+    except (ValueError, KeyError, TypeError) as exc:
         # Accepted, every tile would find no file, and the run would be read as one
         # without changes, never to be read again.
         raise IntegrationBadResponseError(
-            f"Land change run {run_id} has a manifest without its counts files."
-        )
+            f"Land change run {run_id} has a manifest without its counts files ({exc!r})."
+        ) from exc
     if manifest.get("grid") != COUNTS_GRID:
         raise IntegrationBadResponseError(
             f"Land change run {run_id} counts in grid {manifest.get('grid')!r}, "
@@ -364,16 +418,15 @@ class _RangeFile(io.RawIOBase):
 
 def counts_file(run: LandChangeRun, cell: int) -> Optional[str]:
     """The counts file holding a tile's rows, or None if the run has none for it."""
-    level = tile_level(cell)
-    for band in run.manifest.get("bands", []):
-        low, high = band["levels"]
-        if low <= level <= high:
-            if band.get("partition_level") is None:
-                return band["files"][0] if band["files"] else None
-            name = f"z{low:02d}-{high:02d}/{tile_token(parent(cell, band['partition_level']))}.parquet"
-            # sizes names every file: a lookup, not a scan of the band's list per tile.
-            return name if name in run.manifest["sizes"] else None
-    return None
+    band = _band_at(run.manifest, tile_level(cell))
+    if band is None:
+        return None
+    if band.get("partition_level") is None:
+        return band["files"][0] if band["files"] else None
+    low, high = _band_levels(band)
+    name = f"z{low:02d}-{high:02d}/{tile_token(parent(cell, band['partition_level']))}.parquet"
+    # sizes names every file: a lookup, not a scan of the band's list per tile.
+    return name if name in run.manifest["sizes"] else None
 
 
 def _wanted_row_groups(metadata, level: int, cells: list[int]) -> list[int]:
@@ -411,17 +464,38 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
         for name, file_cells in sorted(by_file.items()):
             file_cells.sort()
             level = tile_level(file_cells[0])
-            raw = _RangeFile(http, run.counts_url(base_url, name), run.manifest["sizes"][name])
-            parquet = pq.ParquetFile(io.BufferedReader(raw, buffer_size=1 << 20))
-            groups = _wanted_row_groups(parquet.metadata, level, file_cells)
-            if not groups:
-                continue
-            table = parquet.read_row_groups(groups, columns=_COLUMNS)
-            keep = pc.and_(
-                pc.equal(table["level"], level),
-                pc.is_in(table["cell_id"], value_set=pa.array(file_cells, pa.uint64())),
-            )
-            rows.extend(table.filter(keep).to_pylist())
+            try:
+                raw = _RangeFile(http, run.counts_url(base_url, name), run.manifest["sizes"][name])
+                parquet = pq.ParquetFile(io.BufferedReader(raw, buffer_size=1 << 20))
+                if missing := sorted(set(_COLUMNS) - set(parquet.schema_arrow.names)):
+                    raise IntegrationBadResponseError(
+                        f"Land change run {run.id} has counts without "
+                        f"{', '.join(missing)} ({name})."
+                    )
+                groups = _wanted_row_groups(parquet.metadata, level, file_cells)
+                if not groups:
+                    continue
+                table = parquet.read_row_groups(groups, columns=_COLUMNS)
+                keep = pc.and_(
+                    pc.equal(table["level"], level),
+                    pc.is_in(table["cell_id"], value_set=pa.array(file_cells, pa.uint64())),
+                )
+                rows.extend(table.filter(keep).to_pylist())
+            except IntegrationError:
+                raise
+            # pyarrow reports a damaged file as an Arrow error or an OSError (a bad
+            # footer, a short read). Nothing wider: any other error is a fault here.
+            except (pa.ArrowException, OSError) as exc:
+                # A range read that failed inside pyarrow keeps its own error, which
+                # says whether reading again may work.
+                cause = exc
+                while cause := cause.__cause__ or cause.__context__:
+                    if isinstance(cause, IntegrationError):
+                        raise cause from None
+                raise IntegrationBadResponseError(
+                    f"Land change run {run.id} has counts that cannot be read "
+                    f"({name}: {type(exc).__name__})."
+                ) from exc
     return rows
 
 

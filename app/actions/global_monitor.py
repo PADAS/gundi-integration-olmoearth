@@ -68,10 +68,11 @@ class GlobalMonitor(Monitor):
     async def _take_over_tasked_state(self, identity: dict) -> None:
         """Carry on from a monthly monitor saved when it submitted its own predictions.
 
-        Its alerted changes stay, so a change it already sent updates that event
-        instead of creating a second one; so do a page waiting to be delivered and
-        queued thumbnails. A prediction it was waiting for or reading is stopped:
-        nothing collects it any more.
+        Its alerted changes stay, and are keyed to the map's tiles and change names
+        once any page waiting to be delivered has gone out (flush_outbox), so the
+        map's detection of a change it already sent updates that event instead of
+        creating a second one; queued thumbnails stay too. A prediction it was
+        waiting for or reading is stopped: nothing collects it any more.
         """
         stopped = [job for job in self.state.jobs if job.status in ACTIVE_JOB_STATUSES]
         for job in stopped:
@@ -81,14 +82,17 @@ class GlobalMonitor(Monitor):
         message = (
             "This monthly monitor now reads OlmoEarth's global land change map instead of "
             "submitting predictions. Its events, deliveries waiting to be sent and "
-            "thumbnails are kept, and changes it already sent are updated rather than "
-            "sent again."
+            "thumbnails are kept. A change it already sent is updated, not sent again, "
+            "where the map finds the same kind of change in the same place."
         )
         if stopped:
             message += " No longer collected: prediction(s) " + ", ".join(
                 job.prediction_id for job in stopped
             ) + "."
         await self._warn(message)
+
+    def _job_label(self, job: Job) -> str:
+        return f"Land change run {job.result_id}"
 
     async def submit(self) -> dict:
         # Nothing to submit: OlmoEarth publishes the global map itself. Quiet, like
@@ -158,14 +162,21 @@ class GlobalMonitor(Monitor):
         cell's centre, under the global name, keeping its event, so the change found
         again updates that event instead of getting a second one. Only once the
         outbox is delivered: a pending event finds its alert by the old key. An alert
-        whose new key is taken stays as it is.
+        whose new key is taken, or whose cell cannot be read, stays as it is.
+
+        A cell can lie across a tile's north or south edge with the change in the
+        other tile. The map then finds it under that tile and sends a second event;
+        rare enough to accept rather than keep one alert under two keys.
         """
         if self.state.outbox is not None:
             return
         prefix = f"gh{SITE_PRECISION}:"
         for key in [key for key in self.state.alerts if key.startswith(prefix)]:
             site, change_type = key.rsplit(":", 1)
-            lon, lat = geohash_center(site[len(prefix):])
+            try:
+                lon, lat = geohash_center(site[len(prefix):])
+            except ValueError:
+                continue
             new_key = alert_key(
                 land_change.tile_site_at(lon, lat),
                 land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type),
