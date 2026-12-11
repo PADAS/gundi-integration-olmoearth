@@ -186,7 +186,8 @@ def monitor_for(integration_id: str, config: PullEventsConfig, api) -> Monitor:
 async def action_auth(integration, action_config: AuthenticateConfig) -> dict:
     async with client_for(integration, action_config) as api:
         total = await api.verify_token()
-    if action_config.api_token is None:
+    own = action_config.api_token
+    if own is None or not own.get_secret_value():
         # The connector's own token was checked. What its account can see is not
         # this integration's to know.
         return {"valid_credentials": True}
