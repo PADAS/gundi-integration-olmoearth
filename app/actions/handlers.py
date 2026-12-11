@@ -137,7 +137,7 @@ def api_token(integration, auth_config=None, reads_global_map=False) -> str:
         if shared:
             return shared
     saved = (auth_config or get_auth_config(integration)).api_token
-    if saved is not None:
+    if saved is not None and saved.get_secret_value():
         return saved.get_secret_value()
     if testing:
         shared = deployment_token(base_url)
