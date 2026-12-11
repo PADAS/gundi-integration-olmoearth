@@ -9,7 +9,6 @@ the tasked monitor's own code.
 """
 
 from dataclasses import replace
-from datetime import timedelta
 from typing import Iterable, Optional
 
 from app import settings
@@ -17,7 +16,7 @@ from app.olmoearth import land_change
 from app.olmoearth.change_events import SITE_PRECISION, EventContext, geohash_center
 from app.olmoearth.detection import Detection
 from app.olmoearth.ledger import alert_key
-from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
+from app.services.errors import IntegrationConfigurationError
 
 from . import tasked_monitor
 from .tasked_monitor import Monitor
@@ -32,28 +31,6 @@ GLOBAL_MODEL = "olmoearth-global-land-change"
 # monitor it took over (_take_over_tasked_state) keep their prediction names.
 RUN_JOB_PREFIX = "land-change:"
 MOVED_ERROR = "Stopped when this monitor moved to OlmoEarth's global land change map."
-
-
-# How a run that will not become readable answers: its folder or a counts file is
-# gone. Any other status may pass, so the read is tried again.
-RUN_GONE_STATUSES = (None, 403, 404)
-# How long a job's run may stay gone or unreadable before the job is stopped. Time,
-# not a count of failed runs: one fault is retried, and redelivered, several times
-# within minutes. Long enough for a CDN fault, a manifest being republished or a
-# deployment's mistake to be put right.
-RUN_UNREADABLE_FOR = timedelta(days=1)
-# The longest two sightings of that may be apart and still count as one stretch.
-# Collect runs every 4 hours; after a longer silence (the integration paused, or the
-# CDN failing in some other way) nothing says the run stayed unreadable throughout.
-RUN_UNREADABLE_GAP = timedelta(hours=12)
-
-
-def run_is_gone(exc: Exception) -> bool:
-    """Whether a failed read says the run is gone or unreadable (or the job's area
-    too large for it), not that the CDN failed to serve it."""
-    if isinstance(exc, IntegrationConfigurationError):
-        return True
-    return isinstance(exc, IntegrationBadResponseError) and exc.status_code in RUN_GONE_STATUSES
 
 
 def run_jobs(state: MonitorState) -> list[Job]:
@@ -226,31 +203,7 @@ class GlobalMonitor(Monitor):
         return self._detections[job.result_id]
 
     async def _read_page(self, job: Job) -> Optional[tuple[Iterable[Detection], int, bool]]:
-        try:
-            detections = await self._run_detections(job)
-        except (IntegrationConfigurationError, IntegrationBadResponseError) as exc:
-            if not run_is_gone(exc):
-                raise
-            # The run was withdrawn or cannot be read, or the job's area is too
-            # large. It may yet be put right, so the job is stopped only once that
-            # has lasted RUN_UNREADABLE_FOR. Stopped, so the next run is read: while
-            # a job is active no other starts, and every run looks back over the
-            # same years.
-            seen = job.unreadable_seen
-            if job.unreadable_since is None or seen is None or self.now - seen > RUN_UNREADABLE_GAP:
-                job.unreadable_since = self.now
-            job.unreadable_seen = self.now
-            if self.now - job.unreadable_since < RUN_UNREADABLE_FOR:
-                await self.save()
-                raise
-            await self._stop_job(job, JobStatus.FAILED, exc.message)
-            return None
-        if job.unreadable_since is not None:
-            # The run may have been published again while it could not be read, with
-            # its detections in another order. Read from the start: a change already
-            # sent from this run sends nothing a second time.
-            job.offset = 0
-            job.unreadable_since = job.unreadable_seen = None
+        detections = await self._run_detections(job)
         page = detections[job.offset : job.offset + tasked_monitor.FEATURE_PAGE_SIZE]
         return page, len(page), job.offset + len(page) >= len(detections)
 

@@ -1173,6 +1173,10 @@ class Monitor:
         ) as exc:
             # A result that could not be read, like a job that could not start, is
             # raised after the thumbnails of events already sent have gone out.
+            # Unless the service is failing: thumbnails may come from the same one,
+            # and trying them now would only use up their attempts.
+            if isinstance(exc, IntegrationConnectionError) or (exc.status_code or 0) >= 500:
+                raise
             unstarted = unstarted or exc
         try:
             thumbnails_tried = await self.deliver_thumbnails()

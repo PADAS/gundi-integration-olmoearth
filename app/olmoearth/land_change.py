@@ -306,6 +306,8 @@ def _check_manifest(manifest) -> None:
     files = band["files"]
     if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
         raise TypeError("a band's files are not a list of names")
+    if not files:
+        raise ValueError(f"it names no counts files at level {DETECTION_LEVEL}")
     for name in files:
         if not _is_count(manifest["sizes"][name]):
             raise TypeError(f"the size of {name} is not a number")
@@ -465,6 +467,11 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
             try:
                 raw = _RangeFile(http, run.counts_url(base_url, name), run.manifest["sizes"][name])
                 parquet = pq.ParquetFile(io.BufferedReader(raw, buffer_size=1 << 20))
+                if missing := sorted(set(_COLUMNS) - set(parquet.schema_arrow.names)):
+                    raise IntegrationBadResponseError(
+                        f"Land change run {run.id} has counts without "
+                        f"{', '.join(missing)} ({name})."
+                    )
                 groups = _wanted_row_groups(parquet.metadata, level, file_cells)
                 if not groups:
                     continue
@@ -476,9 +483,9 @@ def read_counts(base_url: str, run: LandChangeRun, cells: Iterable[int]) -> list
                 rows.extend(table.filter(keep).to_pylist())
             except IntegrationError:
                 raise
-            # pyarrow reports a damaged file as an Arrow error, an OSError (a bad
-            # footer, a short read) or a ValueError (a missing column).
-            except (pa.ArrowException, OSError, ValueError, KeyError, TypeError) as exc:
+            # pyarrow reports a damaged file as an Arrow error or an OSError (a bad
+            # footer, a short read). Nothing wider: any other error is a fault here.
+            except (pa.ArrowException, OSError) as exc:
                 # A range read that failed inside pyarrow keeps its own error, which
                 # says whether reading again may work.
                 cause = exc

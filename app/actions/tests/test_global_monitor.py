@@ -701,11 +701,6 @@ def test_alerts_that_cannot_move_stay_as_they_are():
     }
 
 
-GONE = [
-    IntegrationConfigurationError("Land change run 20261201 has no published counts."),
-    IntegrationBadResponseError("Land change run 20261201 has a manifest that cannot be read."),
-    IntegrationBadResponseError("Could not read a counts file (404).", status_code=404),
-]
 HOURS = dt.timedelta(hours=1)
 
 
@@ -722,102 +717,35 @@ def unreadable(error):
     return read_detections
 
 
+GONE = IntegrationBadResponseError("Could not read a counts file (404).", status_code=404)
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", GONE)
-async def test_a_run_that_stays_unreadable_is_stopped(config, api, store, cdn, monkeypatch, error):
+async def test_a_run_that_cannot_be_read_is_reported_each_time(config, api, store, cdn, monkeypatch):
     await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(error))
-    # It may be put right, so for a day it is only reported, however many runs
-    # (scheduled, or redelivered within minutes) find it so.
-    for hours in (0, 0, 0, 0, 0, 0, 0, 4, 8, 12, 16, 20, 23):
-        with pytest.raises(type(error)):
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE))
+    # Whether it is put right, or the monitor is reset to move on, is for a person
+    # to decide: the job stays as it is.
+    for hours in (0, 4, 48):
+        with pytest.raises(IntegrationBadResponseError, match="404"):
             await make_monitor(config, api, store, NOW + hours * HOURS).collect()
-        (job,) = store_jobs(store)
-        assert job.status == "collecting" and job.unreadable_since == NOW
-    monitor = make_monitor(config, api, store, NOW + 24 * HOURS)
-    result = await monitor.collect()
-    assert result["job"]["status"] == "failed" and result["job"]["error"] == error.message
-    logged = monitor_module.log_action_activity.call_args_list[-1].args[2]
-    assert logged.startswith(f"Land change run {RUN} stopped (failed)")
-    # The next run is read, now that no job is active.
-    cdn.newest = NEXT_RUN
-    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
-    await make_monitor(config, api, store, NOW + 28 * HOURS).collect()
-    assert [job.result_id for job in store_jobs(store)] == [RUN, NEXT_RUN]
-
-
-@pytest.mark.asyncio
-async def test_a_run_that_becomes_readable_again_is_read_on(config, api, store, cdn, monkeypatch):
-    await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[0]))
-    with pytest.raises(IntegrationConfigurationError):
-        await make_monitor(config, api, store).collect()
-    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
-    # Read from its start again: the page already sent sends nothing more.
-    again = await make_monitor(config, api, store, NOW + 4 * HOURS).collect()
-    assert again["events_sent"] == 0 and again["pages_read"] == 1
-    result = await make_monitor(config, api, store, NOW + 8 * HOURS).collect()
-    assert result["events_sent"] == 1
     (job,) = store_jobs(store)
-    assert job.status == "complete" and job.unreadable_since is None
-
-
-@pytest.mark.asyncio
-async def test_a_run_republished_while_unreadable_is_read_from_its_start(config, api, store, cdn, monkeypatch):
-    await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[1]))
-    with pytest.raises(IntegrationBadResponseError):
-        await make_monitor(config, api, store).collect()
-    # Published again with a change that sorts before the two already sent.
-    cdn.detections[RUN] = [detection("0", x=10.3)] + cdn.detections[RUN]
+    assert job.status == "collecting" and job.offset == 2
     monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
-    monitor = make_monitor(config, api, store, NOW + 4 * HOURS)
-    first = await monitor.collect()
-    # The new one goes out; "a", read again beside it, was already sent.
-    assert first["events_sent"] == 1 and store_jobs(store)[0].offset == 2
-    rest = await make_monitor(config, api, store, NOW + 8 * HOURS).collect()
-    assert rest["events_sent"] == 1 and rest["job"]["status"] == "complete"
+    result = await make_monitor(config, api, store, NOW + 52 * HOURS).collect()
+    assert result["events_sent"] == 1 and result["job"]["status"] == "complete"
 
 
-@pytest.mark.asyncio
-async def test_a_run_not_seen_unreadable_for_a_while_starts_its_day_again(config, api, store, cdn, monkeypatch):
-    await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[2]))
-    with pytest.raises(IntegrationBadResponseError):
-        await make_monitor(config, api, store).collect()
-    # A day of the CDN failing another way, or of no runs at all, says nothing
-    # about the run. One more sighting after it does not stop the job.
-    with pytest.raises(IntegrationBadResponseError):
-        await make_monitor(config, api, store, NOW + 30 * HOURS).collect()
-    (job,) = store_jobs(store)
-    assert job.status == "collecting" and job.unreadable_since == NOW + 30 * HOURS
-    # Seen every few hours from then, it is stopped a day on.
-    for hours in (34, 38, 42, 46, 50):
-        with pytest.raises(IntegrationBadResponseError):
-            await make_monitor(config, api, store, NOW + hours * HOURS).collect()
-    result = await make_monitor(config, api, store, NOW + 54 * HOURS).collect()
-    assert result["job"]["status"] == "failed"
-
-
-@pytest.mark.asyncio
-async def test_a_stopped_run_is_not_read_again(config, api, store, cdn, monkeypatch):
-    await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[0]))
-    for hours in (0, 4, 8, 12, 16, 20):
-        with pytest.raises(IntegrationConfigurationError):
-            await make_monitor(config, api, store, NOW + hours * HOURS).collect()
-    await make_monitor(config, api, store, NOW + 24 * HOURS).collect()
-    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
-    result = await make_monitor(config, api, store, NOW + 28 * HOURS).collect()
-    assert collect_was_idle(result) and store_jobs(store)[0].status == "failed"
-    status = await make_monitor(config, api, store, NOW + 28 * HOURS).status()
-    assert "It is not read again" in status["next_step"]
+def test_a_stopped_monthly_job_is_named_as_a_run(config, api, store):
+    job = SimpleNamespace(result_id=RUN, prediction_id=RUN)
+    assert make_monitor(config, api, store)._job_label(job) == f"Land change run {RUN}"
+    assert Monitor._job_label(make_monitor(config, api, store), job) == f"Prediction {RUN}"
 
 
 @pytest.mark.asyncio
 async def test_a_read_error_is_reported_even_if_thumbnails_fail_too(config, api, store, cdn, monkeypatch):
     await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[2]))
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE))
     monitor = make_monitor(config, api, store)
     monitor.deliver_thumbnails = AsyncMock(side_effect=RuntimeError("state store down"))
     with pytest.raises(IntegrationBadResponseError, match="404"):
@@ -827,7 +755,7 @@ async def test_a_read_error_is_reported_even_if_thumbnails_fail_too(config, api,
 @pytest.mark.asyncio
 async def test_an_unreadable_run_still_sends_waiting_thumbnails(config, api, store, cdn, monkeypatch):
     await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[2]))
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE))
     monitor = make_monitor(config, api, store)
     monitor.deliver_thumbnails = AsyncMock(return_value=0)
     with pytest.raises(IntegrationBadResponseError, match="404"):
@@ -842,9 +770,12 @@ async def test_a_run_the_cdn_fails_to_serve_is_tried_again(config, api, store, c
 
     monkeypatch.setattr(land_change, "read_detections", failing)
     monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(return_value=0)
     with pytest.raises(IntegrationBadResponseError, match="503"):
         await monitor.collect()
     assert monitor.state.jobs[0].status == "collecting"
+    # A failing service is not asked for thumbnails too.
+    monitor.deliver_thumbnails.assert_not_awaited()
 
 
 def store_jobs(store):

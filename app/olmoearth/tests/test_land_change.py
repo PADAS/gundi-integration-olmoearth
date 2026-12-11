@@ -341,6 +341,7 @@ async def test_no_readable_run_is_a_bad_response(bucket):
     lambda manifest: manifest["bands"][0].update(partition_level=31),
     # Finer than the band's own levels: no tile's file would be found.
     lambda manifest: manifest["bands"][0].update(partition_level=20),
+    lambda manifest: (manifest["bands"][0].update(files=[]), manifest.update(sizes={})),
     lambda manifest: manifest["bands"][0].update(levels=[12, 15]),
     lambda manifest: manifest.update(pixel_area_sq_m="100 m2"),
     lambda manifest: manifest.update(pixel_area_sq_m=0),
@@ -395,7 +396,7 @@ async def test_counts_without_a_column_are_a_bad_response(bucket):
     pq.write_table(pa.table({"level": pa.array([LEVEL], pa.uint8())}), sink)
     bucket.files[f"20261201/lcc_counts_v1/{name}"] = sink.getvalue()
     run.manifest["sizes"][name] = len(sink.getvalue())
-    with pytest.raises(IntegrationBadResponseError, match="counts that cannot be read"):
+    with pytest.raises(IntegrationBadResponseError, match="counts without cell_id"):
         await lc.read_detections(BASE, run, area_over((0, 0)), ["mining"])
 
 
