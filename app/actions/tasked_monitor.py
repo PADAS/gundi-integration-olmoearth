@@ -1174,7 +1174,13 @@ class Monitor:
             # A result that could not be read, like a job that could not start, is
             # raised after the thumbnails of events already sent have gone out.
             unstarted = unstarted or exc
-        thumbnails_tried = await self.deliver_thumbnails()
+        try:
+            thumbnails_tried = await self.deliver_thumbnails()
+        except Exception as exc:
+            # The error held back is the one to report: it stopped the reading.
+            if unstarted:
+                raise unstarted from exc
+            raise
         if unstarted:
             raise unstarted
         # A job the opening flush finished is no longer active, but this run worked on it.
@@ -1187,7 +1193,7 @@ class Monitor:
             "thumbnails_attempted": thumbnails_tried,
             "thumbnails_pending": len(self.state.thumbnails),
             "pages_read": pages,
-            "known_changes": sum(alert.same_as is None for alert in self.state.alerts.values()),
+            "known_changes": len(self.state.alerts),
             # Only the job this run worked on, so log entries stay short as history grows.
             "job": worked_on and {
                 "prediction_id": worked_on.prediction_id,

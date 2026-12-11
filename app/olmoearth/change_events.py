@@ -105,8 +105,19 @@ def _change_end(detection: Detection) -> Optional[date]:
 
 def geohash_center(code: str) -> tuple[float, float]:
     """The longitude and latitude at the middle of a geohash cell."""
-    west, south, east, north = geohash_bounds(code)
-    return (west + east) / 2, (south + north) / 2
+    lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
+    even = True
+    for char in code:
+        bits = _GEOHASH_ALPHABET.index(char)
+        for shift in range(4, -1, -1):
+            span = lon_range if even else lat_range
+            middle = (span[0] + span[1]) / 2
+            if bits >> shift & 1:
+                span[0] = middle
+            else:
+                span[1] = middle
+            even = not even
+    return (lon_range[0] + lon_range[1]) / 2, (lat_range[0] + lat_range[1]) / 2
 
 
 def geohash(lat: float, lon: float, precision: int) -> str:
@@ -128,23 +139,6 @@ def geohash(lat: float, lon: float, precision: int) -> str:
             out.append(_GEOHASH_ALPHABET[cell])
             bits, cell = 0, 0
     return "".join(out)
-
-
-def geohash_bounds(cell: str) -> tuple[float, float, float, float]:
-    """A geohash cell's west, south, east and north edges in degrees."""
-    lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
-    even = True
-    for character in cell:
-        index = _GEOHASH_ALPHABET.index(character)
-        for bit in (16, 8, 4, 2, 1):
-            span = lon_range if even else lat_range
-            middle = (span[0] + span[1]) / 2
-            if index & bit:
-                span[0] = middle
-            else:
-                span[1] = middle
-            even = not even
-    return lon_range[0], lat_range[0], lon_range[1], lat_range[1]
 
 
 # The Land Change page's default minimum confidence, in percent. A change below it is
@@ -210,13 +204,8 @@ def site_of(detection: Detection, position_site: str, alerts: dict[str, AlertRec
     if not detection.sites:
         return position_site
     for site in (*detection.sites, position_site):
-        record = alerts.get(alert_key(site, detection.change_type))
-        if record is None:
-            continue
-        if record.same_as is None:
+        if alert_key(site, detection.change_type) in alerts:
             return site
-        if alert_key(record.same_as, detection.change_type) in alerts:
-            return record.same_as
     return detection.sites[0]
 
 
@@ -331,10 +320,6 @@ def plan_events(
         event = build_event(detection, context, alerts)
         details = event["event_details"]
         key = alert_key(details["site_id"], detection.change_type)
-        if key in alerts and alerts[key].same_as is not None:
-            # It points to a record that is gone (site_of follows one that is not),
-            # so it stands for nothing.
-            del alerts[key]
         action = route(
             alerts,
             key,

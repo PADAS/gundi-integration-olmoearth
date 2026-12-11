@@ -14,9 +14,9 @@ from typing import Iterable, Optional
 
 from app import settings
 from app.olmoearth import land_change
-from app.olmoearth.change_events import SITE_PRECISION, EventContext, geohash_bounds
+from app.olmoearth.change_events import SITE_PRECISION, EventContext, geohash_center
 from app.olmoearth.detection import Detection
-from app.olmoearth.ledger import AlertRecord, alert_key
+from app.olmoearth.ledger import alert_key
 from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
 
 from . import tasked_monitor
@@ -42,6 +42,10 @@ RUN_GONE_STATUSES = (None, 403, 404)
 # within minutes. Long enough for a CDN fault, a manifest being republished or a
 # deployment's mistake to be put right.
 RUN_UNREADABLE_FOR = timedelta(days=1)
+# The longest two sightings of that may be apart and still count as one stretch.
+# Collect runs every 4 hours; after a longer silence (the integration paused, or the
+# CDN failing in some other way) nothing says the run stayed unreadable throughout.
+RUN_UNREADABLE_GAP = timedelta(hours=12)
 
 
 def run_is_gone(exc: Exception) -> bool:
@@ -146,9 +150,7 @@ class GlobalMonitor(Monitor):
             return
         self._rekey_position_alerts()
         run = await current_run()
-        existing = next((job for job in run_jobs(self.state) if job.result_id == run.id), None)
-        if existing is not None:
-            await self._resume_if_readable(existing)
+        if any(job.result_id == run.id for job in run_jobs(self.state)):
             return
         # Before the run becomes a job, so an area too large to read says so here
         # instead of failing every read of it.
@@ -181,63 +183,29 @@ class GlobalMonitor(Monitor):
         model's type name; the global map keys it to a tile (land_change.tile_site)
         and its own legend's name. Each such alert moves to the tile holding its
         cell's centre, under the global name, keeping its event, so the change found
-        again updates that event instead of getting a second one. A cell can lie
-        across a tile edge, with the change in the other tile: that tile gets a
-        record pointing to the alert (AlertRecord.same_as), so the change found
-        there reaches the same event. Only once the outbox is delivered: a pending
-        event finds its alert by the old key. An alert whose new key is taken, or
-        whose cell cannot be read, stays as it is.
+        again updates that event instead of getting a second one. Only once the
+        outbox is delivered: a pending event finds its alert by the old key. An alert
+        whose new key is taken, or whose cell cannot be read, stays as it is.
+
+        A cell can lie across a tile's north or south edge with the change in the
+        other tile. The map then finds it under that tile and sends a second event;
+        rare enough to accept rather than keep one alert under two keys.
         """
         if self.state.outbox is not None:
             return
-        alerts = self.state.alerts
         prefix = f"gh{SITE_PRECISION}:"
-        for key in [key for key in alerts if key.startswith(prefix)]:
-            site, _, change_type = key.rpartition(":")
+        for key in [key for key in self.state.alerts if key.startswith(prefix)]:
+            site, change_type = key.rsplit(":", 1)
             try:
-                west, south, east, north = geohash_bounds(site[len(prefix):])
+                lon, lat = geohash_center(site[len(prefix):])
             except ValueError:
                 continue
-            wanted = land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type)
-            home = land_change.tile_site_at((west + east) / 2, (south + north) / 2)
-            if alert_key(home, wanted) in alerts:
-                continue
-            record = alerts[alert_key(home, wanted)] = alerts.pop(key)
-            # Just inside the cell: an edge it shares with a tile is not in the next.
-            inset = 1e-9
-            for lon, lat in (
-                (west + inset, south + inset), (west + inset, north - inset),
-                (east - inset, south + inset), (east - inset, north - inset),
-            ):
-                other = land_change.tile_site_at(lon, lat)
-                if other != home:
-                    alerts.setdefault(
-                        alert_key(other, wanted),
-                        AlertRecord(
-                            first_sent_at=record.first_sent_at,
-                            last_run_id=record.last_run_id,
-                            same_as=home,
-                        ),
-                    )
-
-    async def _resume_if_readable(self, job: Job) -> None:
-        """Read on a job stopped because its run could not be read, if it now can.
-
-        The run is still the newest, so nothing else would bring its changes. Asked
-        quietly on each collect run: a run that stays unreadable was reported when
-        its job stopped.
-        """
-        if job.status != JobStatus.FAILED or job.unreadable_since is None:
-            return
-        try:
-            await self._run_detections(job)
-        except (IntegrationConfigurationError, IntegrationBadResponseError) as exc:
-            if run_is_gone(exc):
-                return
-            raise
-        job.status, job.error, job.unreadable_since = JobStatus.COLLECTING, None, None
-        await self.save()
-        await self._warn(f"{self._job_label(job)} can be read again, and is read on.")
+            new_key = alert_key(
+                land_change.tile_site_at(lon, lat),
+                land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type),
+            )
+            if new_key not in self.state.alerts:
+                self.state.alerts[new_key] = self.state.alerts.pop(key)
 
     async def _ready_for_paging(self, job: Job) -> bool:
         # A published run is complete; there is nothing to wait for.
@@ -267,17 +235,22 @@ class GlobalMonitor(Monitor):
             # large. It may yet be put right, so the job is stopped only once that
             # has lasted RUN_UNREADABLE_FOR. Stopped, so the next run is read: while
             # a job is active no other starts, and every run looks back over the
-            # same years. unreadable_since stays on the stopped job, which is read
-            # on if its run can be read again while it is the newest
-            # (_resume_if_readable).
-            if job.unreadable_since is None:
+            # same years.
+            seen = job.unreadable_seen
+            if job.unreadable_since is None or seen is None or self.now - seen > RUN_UNREADABLE_GAP:
                 job.unreadable_since = self.now
-                await self.save()
+            job.unreadable_seen = self.now
             if self.now - job.unreadable_since < RUN_UNREADABLE_FOR:
+                await self.save()
                 raise
             await self._stop_job(job, JobStatus.FAILED, exc.message)
             return None
-        job.unreadable_since = None
+        if job.unreadable_since is not None:
+            # The run may have been published again while it could not be read, with
+            # its detections in another order. Read from the start: a change already
+            # sent from this run sends nothing a second time.
+            job.offset = 0
+            job.unreadable_since = job.unreadable_seen = None
         page = detections[job.offset : job.offset + tasked_monitor.FEATURE_PAGE_SIZE]
         return page, len(page), job.offset + len(page) >= len(detections)
 
@@ -309,13 +282,10 @@ class GlobalMonitor(Monitor):
         elif job.status in ACTIVE_JOB_STATUSES:
             next_step = "Collect LCC Events is reading the newest run."
         elif job.status != JobStatus.COMPLETE:
-            again = (
-                "It is read on if it can be read again; otherwise the next run is read "
-                "once it is published."
-                if job.unreadable_since
-                else "It is not read again; the next run is read once it is published."
+            next_step = (
+                f"Reading the newest run stopped ({job.status.value}): {job.error} "
+                "It is not read again; the next run is read once it is published."
             )
-            next_step = f"Reading the newest run stopped ({job.status.value}): {job.error} {again}"
         else:
             next_step = "The newest run is read. The next run is read once it is published."
         return {

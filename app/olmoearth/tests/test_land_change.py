@@ -339,6 +339,8 @@ async def test_no_readable_run_is_a_bad_response(bucket):
     lambda manifest: manifest.update(sizes={name: True for name in manifest["sizes"]}),
     lambda manifest: manifest.update(sizes={name: -1 for name in manifest["sizes"]}),
     lambda manifest: manifest["bands"][0].update(partition_level=31),
+    # Finer than the band's own levels: no tile's file would be found.
+    lambda manifest: manifest["bands"][0].update(partition_level=20),
     lambda manifest: manifest["bands"][0].update(levels=[12, 15]),
     lambda manifest: manifest.update(pixel_area_sq_m="100 m2"),
     lambda manifest: manifest.update(pixel_area_sq_m=0),
@@ -450,6 +452,8 @@ def test_changes_dated_only_to_the_year_say_so():
     {"levels": [0, 8], "partition_level": None, "files": ["z00-08/missing.parquet"]},
     {"levels": "all", "files": {}},
     {"levels": [0, 40], "files": []},
+    {"levels": [0, 8]},
+    None,
 ])
 async def test_a_fault_in_a_band_monitors_never_read_does_not_cost_the_run(bucket, coarse):
     bucket.add_run("20261201", [row(tile())])

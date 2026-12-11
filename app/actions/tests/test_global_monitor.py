@@ -667,21 +667,6 @@ def test_an_unreadable_token_file_does_not_run_a_monthly_monitor_without_a_token
         handlers.client_for(integration_at(), reads_global_map=True)
 
 
-def edge_cell():
-    """A geohash cell lying across the edge between two tiles, north to south (east
-    to west, cells line up with tiles), with those tiles' sites."""
-    from app.olmoearth.change_events import geohash, geohash_bounds
-
-    x, y = 34900, 30900
-    west, _, east, north = land_change.xy_bounds(x, y, land_change.DETECTION_LEVEL)
-    cell = geohash(north, (west + east) / 2, 7)
-    _, south, _, top = geohash_bounds(cell)
-    home = land_change.tile_site_at((west + east) / 2, (south + top) / 2)
-    both = {f"tile:16-{x}-{y - 1}", f"tile:16-{x}-{y}"}
-    (other,) = both - {home}
-    return cell, home, other
-
-
 def rekeyed(alerts):
     from app.actions.tasked_state import MonitorState
 
@@ -693,23 +678,6 @@ def rekeyed(alerts):
 
 def old_alert(event_id="er-1"):
     return {"first_sent_at": NOW.isoformat(), "last_run_id": "p", "gundi_event_id": event_id}
-
-
-def test_an_alert_on_a_tile_edge_is_reached_from_both_tiles():
-    from app.olmoearth.change_events import site_of
-
-    cell, home, other = edge_cell()
-    alerts = rekeyed({f"gh7:{cell}:new_road": old_alert()})
-    assert sorted(alerts) == sorted([f"{home}:new_road", f"{other}:new_road"])
-    assert alerts[f"{home}:new_road"].gundi_event_id == "er-1"
-    # The other tile only points to it, so the change is one record and one event.
-    assert alerts[f"{other}:new_road"].same_as == home
-    there = Detection(id="d", geometry={}, change_type="new_road", changed_on=NOW.date(),
-                      properties={}, sites=(other,))
-    assert site_of(there, "gh7:elsewhere", alerts) == home
-    # A cell inside one tile gets no pointer, and re-keying again changes nothing.
-    assert len(rekeyed({f"gh7:{geohash_in_one_tile()}:new_road": old_alert()})) == 1
-    assert rekeyed(dict(alerts)) == alerts
 
 
 def geohash_in_one_tile():
@@ -731,21 +699,6 @@ def test_alerts_that_cannot_move_stay_as_they_are():
         f"{tile}:new_road": "er-there",
         f"gh7:{cell}:new_road": "er-late",
     }
-
-
-def test_a_pointer_to_a_record_that_is_gone_stands_for_nothing(config):
-    from app.olmoearth.change_events import plan_events
-    from app.olmoearth.ledger import AlertRecord
-
-    found = detection()
-    key = f"{found.sites[0]}:{found.change_type}"
-    alerts = {key: AlertRecord(first_sent_at=NOW, last_run_id="p", same_as="tile:16-1-1")}
-    monitor = GlobalMonitor("integration-1", config, SimpleNamespace(base_url="https://example.test"),
-                            None, None, NOW)
-    context = monitor._event_context(SimpleNamespace(
-        prediction_id=RUN, result_id=RUN, model_id="m", reference_time="x", viewer_config_id=None))
-    events, updates = plan_events([found], context, alerts)
-    assert len(events) == 1 and updates == [] and alerts[key].same_as is None
 
 
 GONE = [
@@ -776,7 +729,7 @@ async def test_a_run_that_stays_unreadable_is_stopped(config, api, store, cdn, m
     monkeypatch.setattr(land_change, "read_detections", unreadable(error))
     # It may be put right, so for a day it is only reported, however many runs
     # (scheduled, or redelivered within minutes) find it so.
-    for hours in (0, 0, 0, 0, 0, 0, 0, 4, 23):
+    for hours in (0, 0, 0, 0, 0, 0, 0, 4, 8, 12, 16, 20, 23):
         with pytest.raises(type(error)):
             await make_monitor(config, api, store, NOW + hours * HOURS).collect()
         (job,) = store_jobs(store)
@@ -800,45 +753,75 @@ async def test_a_run_that_becomes_readable_again_is_read_on(config, api, store, 
     with pytest.raises(IntegrationConfigurationError):
         await make_monitor(config, api, store).collect()
     monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
-    result = await make_monitor(config, api, store, NOW + 4 * HOURS).collect()
+    # Read from its start again: the page already sent sends nothing more.
+    again = await make_monitor(config, api, store, NOW + 4 * HOURS).collect()
+    assert again["events_sent"] == 0 and again["pages_read"] == 1
+    result = await make_monitor(config, api, store, NOW + 8 * HOURS).collect()
     assert result["events_sent"] == 1
     (job,) = store_jobs(store)
     assert job.status == "complete" and job.unreadable_since is None
 
 
 @pytest.mark.asyncio
-async def test_a_stopped_run_is_read_on_once_it_can_be_read(config, api, store, cdn, monkeypatch):
+async def test_a_run_republished_while_unreadable_is_read_from_its_start(config, api, store, cdn, monkeypatch):
     await start_reading(config, api, store, cdn)
-    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[0]))
-    with pytest.raises(IntegrationConfigurationError):
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[1]))
+    with pytest.raises(IntegrationBadResponseError):
         await make_monitor(config, api, store).collect()
-    await make_monitor(config, api, store, NOW + 24 * HOURS).collect()
-    assert store_jobs(store)[0].status == "failed"
-    status = await make_monitor(config, api, store, NOW + 25 * HOURS).status()
-    assert "read on if it can be read again" in status["next_step"]
-    # Still unreadable: asked quietly, and nothing changes.
-    monitor_module.log_action_activity.reset_mock()
-    quiet = await make_monitor(config, api, store, NOW + 28 * HOURS).collect()
-    assert collect_was_idle(quiet) and store_jobs(store)[0].status == "failed"
-    monitor_module.log_action_activity.assert_not_called()
-    # Put right while it is still the newest run: read on from where it stopped.
+    # Published again with a change that sorts before the two already sent.
+    cdn.detections[RUN] = [detection("0", x=10.3)] + cdn.detections[RUN]
     monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
-    result = await make_monitor(config, api, store, NOW + 32 * HOURS).collect()
-    assert result["events_sent"] == 1
-    (job,) = store_jobs(store)
-    assert job.status == "complete" and job.error is None and job.unreadable_since is None
-    assert "can be read again" in monitor_module.log_action_activity.call_args_list[0].args[2]
+    monitor = make_monitor(config, api, store, NOW + 4 * HOURS)
+    first = await monitor.collect()
+    # The new one goes out; "a", read again beside it, was already sent.
+    assert first["events_sent"] == 1 and store_jobs(store)[0].offset == 2
+    rest = await make_monitor(config, api, store, NOW + 8 * HOURS).collect()
+    assert rest["events_sent"] == 1 and rest["job"]["status"] == "complete"
 
 
 @pytest.mark.asyncio
-async def test_a_job_stopped_for_another_reason_is_not_read_again(config, api, store, cdn):
+async def test_a_run_not_seen_unreadable_for_a_while_starts_its_day_again(config, api, store, cdn, monkeypatch):
     await start_reading(config, api, store, cdn)
-    state = store.value
-    state["jobs"][0].update(status="failed", error="At offset 2: a bad detection")
-    store.value = state
-    result = await make_monitor(config, api, store, NOW + 4 * HOURS).collect()
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[2]))
+    with pytest.raises(IntegrationBadResponseError):
+        await make_monitor(config, api, store).collect()
+    # A day of the CDN failing another way, or of no runs at all, says nothing
+    # about the run. One more sighting after it does not stop the job.
+    with pytest.raises(IntegrationBadResponseError):
+        await make_monitor(config, api, store, NOW + 30 * HOURS).collect()
+    (job,) = store_jobs(store)
+    assert job.status == "collecting" and job.unreadable_since == NOW + 30 * HOURS
+    # Seen every few hours from then, it is stopped a day on.
+    for hours in (34, 38, 42, 46, 50):
+        with pytest.raises(IntegrationBadResponseError):
+            await make_monitor(config, api, store, NOW + hours * HOURS).collect()
+    result = await make_monitor(config, api, store, NOW + 54 * HOURS).collect()
+    assert result["job"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_run_is_not_read_again(config, api, store, cdn, monkeypatch):
+    await start_reading(config, api, store, cdn)
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[0]))
+    for hours in (0, 4, 8, 12, 16, 20):
+        with pytest.raises(IntegrationConfigurationError):
+            await make_monitor(config, api, store, NOW + hours * HOURS).collect()
+    await make_monitor(config, api, store, NOW + 24 * HOURS).collect()
+    monkeypatch.setattr(land_change, "read_detections", cdn.read_detections)
+    result = await make_monitor(config, api, store, NOW + 28 * HOURS).collect()
     assert collect_was_idle(result) and store_jobs(store)[0].status == "failed"
-    assert cdn.reads == [RUN]
+    status = await make_monitor(config, api, store, NOW + 28 * HOURS).status()
+    assert "It is not read again" in status["next_step"]
+
+
+@pytest.mark.asyncio
+async def test_a_read_error_is_reported_even_if_thumbnails_fail_too(config, api, store, cdn, monkeypatch):
+    await start_reading(config, api, store, cdn)
+    monkeypatch.setattr(land_change, "read_detections", unreadable(GONE[2]))
+    monitor = make_monitor(config, api, store)
+    monitor.deliver_thumbnails = AsyncMock(side_effect=RuntimeError("state store down"))
+    with pytest.raises(IntegrationBadResponseError, match="404"):
+        await monitor.collect()
 
 
 @pytest.mark.asyncio

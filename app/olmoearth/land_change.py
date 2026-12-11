@@ -299,8 +299,10 @@ def _check_manifest(manifest) -> None:
     if band is None:
         raise ValueError(f"it has no counts at level {DETECTION_LEVEL}")
     partition = band.get("partition_level")
-    if partition is not None and not (_is_count(partition) and partition <= MAX_LEVEL):
-        raise TypeError("a band's partition level is not a level")
+    # A file holds the tiles under one tile at the partition level, so that level is
+    # no finer than the band's own.
+    if partition is not None and not (_is_count(partition) and partition <= _band_levels(band)[0]):
+        raise TypeError("a band's partition level is not a level above its own")
     files = band["files"]
     if not isinstance(files, list) or not all(isinstance(name, str) for name in files):
         raise TypeError("a band's files are not a list of names")
@@ -325,23 +327,13 @@ async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Option
         raise IntegrationBadResponseError(
             f"Land change run {run_id} has a manifest that cannot be read ({exc!r})."
         ) from exc
-    bands, sizes = manifest.get("bands"), manifest.get("sizes")
-    if not (
-        isinstance(bands, list)
-        and bands
-        and all(isinstance(b, dict) and "levels" in b and "files" in b for b in bands)
-        and isinstance(sizes, dict)
-    ):
-        # Accepted, every tile would find no file, and the run would be read as one
-        # without changes, never to be read again.
-        raise IntegrationBadResponseError(
-            f"Land change run {run_id} has a manifest without its counts files."
-        )
     try:
         _check_manifest(manifest)
     except (ValueError, KeyError, TypeError) as exc:
+        # Accepted, every tile would find no file, and the run would be read as one
+        # without changes, never to be read again.
         raise IntegrationBadResponseError(
-            f"Land change run {run_id} has a manifest that cannot be read ({exc!r})."
+            f"Land change run {run_id} has a manifest without its counts files ({exc!r})."
         ) from exc
     if manifest.get("grid") != COUNTS_GRID:
         raise IntegrationBadResponseError(
