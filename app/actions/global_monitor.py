@@ -13,8 +13,9 @@ from typing import Iterable, Optional
 
 from app import settings
 from app.olmoearth import land_change
-from app.olmoearth.change_events import EventContext
+from app.olmoearth.change_events import SITE_PRECISION, EventContext, geohash_center
 from app.olmoearth.detection import Detection
+from app.olmoearth.ledger import alert_key
 from app.services.errors import IntegrationConfigurationError
 
 from . import tasked_monitor
@@ -120,6 +121,7 @@ class GlobalMonitor(Monitor):
         """
         if any(job.status in ACTIVE_JOB_STATUSES for job in self.state.jobs):
             return
+        self._rekey_position_alerts()
         run = await current_run()
         if any(job.result_id == run.id for job in run_jobs(self.state)):
             return
@@ -146,6 +148,30 @@ class GlobalMonitor(Monitor):
             )
         )
         await self.save()
+
+    def _rekey_position_alerts(self) -> None:
+        """Key the changes a taken-over tasked monitor alerted as the global map does.
+
+        A tasked monitor keyed a change to a geohash cell (``gh7:``) and the tasked
+        model's type name; the global map keys it to a tile (land_change.tile_site)
+        and its own legend's name. Each such alert moves to the tile holding its
+        cell's centre, under the global name, keeping its event, so the change found
+        again updates that event instead of getting a second one. Only once the
+        outbox is delivered: a pending event finds its alert by the old key. An alert
+        whose new key is taken stays as it is.
+        """
+        if self.state.outbox is not None:
+            return
+        prefix = f"gh{SITE_PRECISION}:"
+        for key in [key for key in self.state.alerts if key.startswith(prefix)]:
+            site, change_type = key.rsplit(":", 1)
+            lon, lat = geohash_center(site[len(prefix):])
+            new_key = alert_key(
+                land_change.tile_site_at(lon, lat),
+                land_change.LEGACY_CHANGE_TYPES.get(change_type, change_type),
+            )
+            if new_key not in self.state.alerts:
+                self.state.alerts[new_key] = self.state.alerts.pop(key)
 
     async def _ready_for_paging(self, job: Job) -> bool:
         # A published run is complete; there is nothing to wait for.

@@ -103,6 +103,23 @@ def _change_end(detection: Detection) -> Optional[date]:
     return parse_change_date(raw[CHANGE_END_PROPERTY]) if CHANGE_END_PROPERTY in raw else None
 
 
+def geohash_center(code: str) -> tuple[float, float]:
+    """The longitude and latitude at the middle of a geohash cell."""
+    lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
+    even = True
+    for char in code:
+        bits = _GEOHASH_ALPHABET.index(char)
+        for shift in range(4, -1, -1):
+            span = lon_range if even else lat_range
+            middle = (span[0] + span[1]) / 2
+            if bits >> shift & 1:
+                span[0] = middle
+            else:
+                span[1] = middle
+            even = not even
+    return (lon_range[0] + lon_range[1]) / 2, (lat_range[0] + lat_range[1]) / 2
+
+
 def geohash(lat: float, lon: float, precision: int) -> str:
     lat_range, lon_range = [-90.0, 90.0], [-180.0, 180.0]
     bits, cell, even, out = 0, 0, True, []
@@ -228,7 +245,11 @@ def build_event(
             "first_discovered_at": context.now.isoformat(),
             "last_seen_at": context.now.isoformat(),
             "estimated_change_date": detection.changed_on.isoformat(),
-            "change_date_precision": CHANGE_DATE_PRECISION,
+            # The model's, unless the detection knows better (the global map's older
+            # changes are dated only to the year).
+            "change_date_precision": detection.properties.get(
+                "change_date_precision", CHANGE_DATE_PRECISION
+            ),
             "prediction_reference_time": context.reference_time,
             "site_id": site,
             **form_fields(detection),

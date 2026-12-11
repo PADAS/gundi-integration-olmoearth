@@ -73,8 +73,11 @@ CHANGE_SCORE_MAX = 255
 _LISTING_NS = {"s3": "http://doc.s3.amazonaws.com/2006-03-01"}
 _COLUMNS = [
     "level", "cell_id", "pre_change", "post_change",
-    "start_from", "end_until", "confidence_min", "pixel_count",
+    "start_from", "start_until", "end_until", "confidence_min", "pixel_count",
 ]
+# The counts bin dates by month for the run's last 24 months and by calendar year
+# before that; a bin longer than this is a year.
+LONGEST_MONTH_DAYS = 31
 TIMEOUT = httpx.Timeout(30.0)
 
 
@@ -268,6 +271,18 @@ async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Option
         raise IntegrationBadResponseError(
             f"Land change run {run_id} has a manifest that cannot be read ({exc!r})."
         ) from exc
+    bands, sizes = manifest.get("bands"), manifest.get("sizes")
+    if not (
+        isinstance(bands, list)
+        and bands
+        and all(isinstance(b, dict) and "levels" in b and "files" in b for b in bands)
+        and isinstance(sizes, dict)
+    ):
+        # Accepted, every tile would find no file, and the run would be read as one
+        # without changes, never to be read again.
+        raise IntegrationBadResponseError(
+            f"Land change run {run_id} has a manifest without its counts files."
+        )
     if manifest.get("grid") != COUNTS_GRID:
         raise IntegrationBadResponseError(
             f"Land change run {run_id} counts in grid {manifest.get('grid')!r}, "
@@ -356,7 +371,8 @@ def counts_file(run: LandChangeRun, cell: int) -> Optional[str]:
             if band.get("partition_level") is None:
                 return band["files"][0] if band["files"] else None
             name = f"z{low:02d}-{high:02d}/{tile_token(parent(cell, band['partition_level']))}.parquet"
-            return name if name in band["files"] else None
+            # sizes names every file: a lookup, not a scan of the band's list per tile.
+            return name if name in run.manifest["sizes"] else None
     return None
 
 
@@ -423,6 +439,25 @@ def wanted_change_types(selected_types: Iterable[str]) -> Optional[set[str]]:
 def tile_site(x: int, y: int, level: int = DETECTION_LEVEL) -> str:
     """A tile as a site ID (Detection.sites)."""
     return f"tile:{level}-{x}-{y}"
+
+
+def tile_site_at(lon: float, lat: float, level: int = DETECTION_LEVEL) -> str:
+    """The site ID of the tile holding a point."""
+    n = 1 << level
+    x = min(n - 1, max(0, math.floor(_x_of(lon, level))))
+    y = min(n - 1, max(0, math.floor(_y_of(lat, level))))
+    return tile_site(x, y, level)
+
+
+def date_precision(rows: list[dict]) -> str:
+    """"year" when the earliest start is a calendar-year bin, else "month"."""
+    first = min(row["start_from"] for row in rows)
+    starts = [row for row in rows if row["start_from"] == first]
+    long_bin = any(
+        row.get("start_until") and (row["start_until"] - first).days > LONGEST_MONTH_DAYS
+        for row in starts
+    )
+    return "year" if long_bin else "month"
 
 
 def _what_was_lost(rows: list[dict]) -> list[str]:
@@ -510,6 +545,7 @@ def detections_from_counts(
                         CHANGE_SCORE_PROPERTY: round(confidence * CHANGE_SCORE_MAX / 100),
                         "oe_area_sq_km": round(pixels * pixel_area / 1e6, 4),
                         "oe_land_change_run": run.id,
+                        "change_date_precision": date_precision(group_rows),
                     },
                 )
             )

@@ -327,3 +327,40 @@ async def test_no_readable_run_is_a_bad_response(bucket):
     bucket.add_run("20261201", grid="s2")
     with pytest.raises(IntegrationBadResponseError, match="grid"):
         await lc.find_run(BASE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop", [
+    {"bands": None}, {"bands": []}, {"bands": [{"levels": [12, 16]}]}, {"sizes": None},
+])
+async def test_a_manifest_without_its_counts_files_is_passed_over(bucket, drop):
+    # Accepted, the run would be read as one without changes and never read again.
+    bucket.add_run("20261201")
+    bucket.add_run("20270101")
+    path = "20270101/lcc_counts_v1/manifest.json"
+    manifest = json.loads(bucket.files[path])
+    manifest.update(drop)
+    bucket.files[path] = json.dumps({k: v for k, v in manifest.items() if v is not None}).encode()
+    assert (await lc.find_run(BASE)).id == "20261201"
+    with pytest.raises(IntegrationBadResponseError, match="without its counts files"):
+        await lc.find_run(BASE, pinned="20270101")
+
+
+def test_a_tiles_file_is_found_by_name():
+    name = f"z12-16/{lc.tile_token(lc.parent(tile(), 7))}.parquet"
+    run = lc.LandChangeRun(id="r", run_date=D(2026, 11, 22), manifest={
+        "bands": [{"levels": [12, 16], "partition_level": 7, "files": [name]}],
+        "sizes": {name: 1},
+    })
+    assert lc.counts_file(run, tile()) == name
+    assert lc.counts_file(run, lc.tile_id(0, 0, LEVEL)) is None
+
+
+def test_changes_dated_only_to_the_year_say_so():
+    area = area_over((0, 0), (1, 0))
+    yearly = row(tile(), start=D(2022, 1, 1))
+    yearly["start_until"] = D(2023, 1, 1)
+    (older,) = detections([yearly, row(tile(1), start=D(2026, 8, 1))], area)
+    assert older.properties["change_date_precision"] == "year"
+    (recent,) = detections([row(tile(), start=D(2026, 8, 1))], area)
+    assert recent.properties["change_date_precision"] == "month"

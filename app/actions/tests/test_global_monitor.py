@@ -16,6 +16,7 @@ from app.actions.global_monitor import GLOBAL_MODEL, GlobalMonitor
 from app.actions.handlers import api_token, collect_was_idle, monitor_for, submit_was_idle
 from app.actions.tasked_monitor import Monitor
 from app.olmoearth import client, land_change
+from app.olmoearth.delivery import GundiDeliveryError
 from app.olmoearth.detection import Detection
 from app.services.errors import IntegrationBadResponseError, IntegrationConfigurationError
 
@@ -96,6 +97,8 @@ def detection(fid="a", change_type="new_mining_or_quarry", start="2026-08-01",
         },
         change_type=change_type,
         changed_on=dt.date.fromisoformat(start),
+        # The tile it lies in, as land_change names its sites.
+        sites=(land_change.tile_site_at(x + .005, 10.405),),
         properties={
             "post_change": change_type,
             "pre_change": list(pre_change),
@@ -283,14 +286,13 @@ def tasked_state(**extra):
 
 @pytest.mark.asyncio
 async def test_a_tasked_monthly_monitor_is_taken_over(config, api, store, cdn):
-    from app.olmoearth.change_events import build_event, event_alert_key
+    from app.olmoearth.change_events import geohash
 
-    # The change a tasked prediction already sent, which the global map finds again.
+    # A mining change a tasked prediction already sent, keyed as the tasked monitor
+    # keyed it: a geohash cell and the tasked model's name. The global map finds it
+    # again in the tile holding that cell, as new_mining_or_quarry.
     found = detection()
-    key = event_alert_key(build_event(found, make_monitor(config, api, store)._event_context(
-        SimpleNamespace(prediction_id="p-old", result_id="r-old", model_id="m",
-                        reference_time="x", viewer_config_id=None)
-    )))
+    key = f"gh7:{geohash(10.405, 10.505, 7)}:mining"
     store.value = tasked_state(alerts={key: {
         "first_sent_at": NOW.isoformat(), "last_run_id": "p-old",
         "gundi_event_id": "er-1", "external_event_id": "x-1",
@@ -306,8 +308,35 @@ async def test_a_tasked_monthly_monitor_is_taken_over(config, api, store, cdn):
     assert jobs[f"land-change:{RUN}"].status == "complete"
     assert monitor.state.identity["source"] == "global_land_change"
     assert monitor.state.generation == 2
+    assert list(monitor.state.alerts) == [f"{found.sites[0]}:new_mining_or_quarry"]
     logged = monitor_module.log_action_activity.call_args_list[0].args[2]
     assert "now reads OlmoEarth's global land change map" in logged and "p-live" in logged
+
+
+@pytest.mark.asyncio
+async def test_alerts_are_rekeyed_only_once_the_page_waiting_for_them_is_delivered(config, api, store, cdn):
+    from app.olmoearth.change_events import geohash
+
+    key = f"gh7:{geohash(10.405, 10.505, 7)}:mining"
+    waiting = {"title": "waiting", "event_details": {
+        "site_id": key.rsplit(":", 1)[0], "change_outcome": "mining", "external_event_id": "x-1",
+    }}
+    store.value = tasked_state(
+        alerts={key: {"first_sent_at": NOW.isoformat(), "last_run_id": "p-live", "external_event_id": "x-1"}},
+        outbox={"job_name": "live", "events": [waiting], "next_offset": 1, "complete": True},
+    )
+    monitor = make_monitor(config, api, store)
+    monitor.sender.send = AsyncMock(side_effect=GundiDeliveryError("down"))
+    with pytest.raises(GundiDeliveryError):
+        await monitor.collect()
+    # Still under its old key, where the pending event will look for it.
+    assert key in store.value["alerts"]
+    monitor = make_monitor(config, api, store)
+    await monitor.collect()
+    (record,) = monitor.state.alerts.values()
+    # The delivered event's ID was recorded before the key moved.
+    assert record.gundi_event_id == "gundi-0"
+    assert list(monitor.state.alerts) == [f"{detection().sites[0]}:new_mining_or_quarry"]
 
 
 @pytest.mark.asyncio
@@ -636,3 +665,14 @@ def test_an_unreadable_token_file_does_not_run_a_monthly_monitor_without_a_token
     saved(monkeypatch)
     with pytest.raises(IntegrationConfigurationError, match="could not be read"):
         handlers.client_for(integration_at(), reads_global_map=True)
+
+
+@pytest.mark.asyncio
+async def test_an_event_dated_to_the_year_says_so(config, api, store, cdn):
+    older = detection(start="2022-01-01")
+    older.properties["change_date_precision"] = "year"
+    cdn.detections[RUN] = [older, detection("b", x=10.7)]
+    monitor = make_monitor(config, api, store)
+    await monitor.collect()
+    precisions = sorted(e["event_details"]["change_date_precision"] for e in monitor.sender.send.call_args.args[0])
+    assert precisions == ["month", "year"]
