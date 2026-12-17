@@ -73,7 +73,7 @@ class Bucket:
         data = parquet(list(rows))
         self.files[f"{run_id}/lcc_counts_v1/{name}"] = data
         self.files[f"{run_id}/lcc_counts_v1/manifest.json"] = json.dumps({
-            "run_date": run_date, "grid": grid, "pixel_area_sq_m": 100.0,
+            "run_date": run_date, "grid": grid, "pixel_area_sq_m": "100.0", "confidence_bucket_pct": "10",
             "bands": [{"levels": [12, 16], "partition_level": 7, "files": [name]}],
             "files": [name], "sizes": {name: len(data)},
         }).encode()
