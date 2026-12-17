@@ -44,6 +44,17 @@ class Cadence(str, Enum):
     MONTHLY = "monthly"
 
 
+class ChangeConfidence(str, Enum):
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+
+
+# The median confidence of a change's pixels each level asks for. Low is what the
+# Land Change page shows by default.
+CONFIDENCE_PCT = {ChangeConfidence.HIGH: 90, ChangeConfidence.MEDIUM: 80, ChangeConfidence.LOW: 50}
+
+
 class PostChange(str, Enum):
     VEGETATION_GROWTH = "vegetation_growth"
     NEW_BUILDING = "new_building"
@@ -150,6 +161,12 @@ class PullEventsConfig(PullActionConfiguration):
         None,
         description="Optional fixed event-date cutoff. Never advanced as an ingestion watermark.",
     )
+    change_confidence: ChangeConfidence = FieldWithUIOptions(
+        ChangeConfidence.HIGH,
+        title="Change confidence",
+        description="How sure the map must be that a place changed. High: half of a change's pixels are at least 90% likely to have changed. Medium: 80%. Low: 50%, as the Land Change page shows by default. Monthly monitors; applies from the next run.",
+        ui_options=UIOptions(widget="select"),
+    )
     include_thumbnails: bool = FieldWithUIOptions(
         False, title="Attach before and after satellite thumbnails",
         description="Attach Sentinel-2 images within 90 days on each side of the change, with scene cloud cover at most 20%. Missing imagery does not prevent events. Applies to new predictions.",
@@ -228,6 +245,7 @@ class PullEventsConfig(PullActionConfiguration):
             "select_all_types",
             "post_change_types",
             "changes_since",
+            "change_confidence",
             "event_type",
             "*",
         ]
@@ -253,6 +271,10 @@ class PullEventsConfig(PullActionConfiguration):
     def selected_types(self) -> List[str]:
         types = list(PostChange) if self.select_all_types else self.post_change_types
         return [value.value for value in types]
+
+    @property
+    def confidence_pct(self) -> int:
+        return CONFIDENCE_PCT[self.change_confidence]
 
 
 class SubmitPredictionsConfig(PullActionConfiguration):
