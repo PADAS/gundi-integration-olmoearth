@@ -569,6 +569,18 @@ def _components(cells: set[tuple[int, int]]) -> list[list[tuple[int, int]]]:
     return groups
 
 
+def median_confidence(rows: list[dict]) -> int:
+    """The confidence bucket that the middle one of the rows' pixels falls in."""
+    rows = sorted(rows, key=lambda row: row["confidence_min"])
+    half = sum(row["pixel_count"] for row in rows) / 2
+    seen = 0
+    for row in rows:
+        seen += row["pixel_count"]
+        if seen >= half:
+            return row["confidence_min"]
+    return rows[-1]["confidence_min"]
+
+
 def detections_from_counts(
     rows: Iterable[dict],
     tiles: dict[int, tuple[int, int]],
@@ -576,12 +588,16 @@ def detections_from_counts(
     run: LandChangeRun,
     selected_types: Iterable[str],
     changes_since: Optional[date] = None,
+    min_confidence: int = MIN_CONFIDENCE_PCT,
     level: int = DETECTION_LEVEL,
 ) -> list[Detection]:
     """One detection per change type for each group of neighbouring tiles that saw
     it, sorted by ID so pages read in a stable order.
 
-    Only pixels at least MIN_CONFIDENCE_PCT confident count. A detection's polygon is
+    Only pixels at least MIN_CONFIDENCE_PCT confident count. A detection is kept
+    when the median confidence of its pixels is at least ``min_confidence``: nearly
+    every changed tile holds some very confident pixels, so a bar on single pixels
+    would keep almost every change. A detection's polygon is
     its tiles, clipped to the area; its dates run from the earliest month a change
     started to the end of the latest month one ended.
     """
@@ -610,7 +626,10 @@ def detections_from_counts(
                 max(row["end_until"] for row in group_rows) - timedelta(days=1), run.run_date
             )
             pixels = sum(row["pixel_count"] for row in group_rows)
-            confidence = max(row["confidence_min"] for row in group_rows)
+            confidence = median_confidence(group_rows)
+            if confidence < min_confidence:
+                continue
+            highest = max(row["confidence_min"] for row in group_rows)
             x, y = group[0]
             detections.append(
                 Detection(
@@ -628,7 +647,7 @@ def detections_from_counts(
                         CHANGE_END_PROPERTY: max(first, last).isoformat(),
                         "changed_pixels": pixels,
                         "confidence_pct": confidence,
-                        CHANGE_SCORE_PROPERTY: round(confidence * CHANGE_SCORE_MAX / 100),
+                        CHANGE_SCORE_PROPERTY: round(highest * CHANGE_SCORE_MAX / 100),
                         "oe_area_sq_km": round(pixels * pixel_area / 1e6, 4),
                         "oe_land_change_run": run.id,
                         "change_date_precision": date_precision(group_rows),
@@ -644,6 +663,7 @@ async def read_detections(
     area: dict,
     selected_types: Iterable[str],
     changes_since: Optional[date] = None,
+    min_confidence: int = MIN_CONFIDENCE_PCT,
 ) -> list[Detection]:
     """The run's detections in ``area``. All of it runs off the event loop: listing
     a large area's tiles and joining their outlines is CPU work, and reading the
@@ -652,6 +672,8 @@ async def read_detections(
     def read() -> list[Detection]:
         tiles = tiles_in_area(area)
         rows = read_counts(base_url, run, tiles)
-        return detections_from_counts(rows, tiles, area, run, selected_types, changes_since)
+        return detections_from_counts(
+            rows, tiles, area, run, selected_types, changes_since, min_confidence
+        )
 
     return await asyncio.to_thread(read)

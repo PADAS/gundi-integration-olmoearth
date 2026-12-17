@@ -269,6 +269,32 @@ def test_nothing_confident_enough_finds_nothing():
     assert detections([row(tile(), confidence=40)], area) == []
 
 
+@pytest.mark.parametrize("bar, kept", [(90, []), (80, ["mixed"]), (50, ["mixed", "unsure"])])
+def test_a_change_is_kept_when_most_of_its_pixels_meet_the_bar(bar, kept):
+    area = area_over((0, 0), (2, 0))
+    rows = [
+        # A few very confident pixels do not lift a change whose bulk is less sure.
+        row(tile(), confidence=90, pixels=4),
+        row(tile(), confidence=80, pixels=6),
+        row(tile(2), confidence=90, pixels=1),
+        row(tile(2), confidence=60, pixels=9),
+    ]
+    found = lc.detections_from_counts(
+        rows, lc.tiles_in_area(area), area, RUN, ["mining"], min_confidence=bar
+    )
+    names = {f"{X}-{Y}": "mixed", f"{X + 2}-{Y}": "unsure"}
+    assert [names[d.id.rsplit(f"{LEVEL}-", 1)[1]] for d in found] == kept
+    for d in found:
+        # Its median confidence; the score still shows its most confident pixels.
+        assert d.properties["change_score_max_num"] == 230
+    assert [d.properties["confidence_pct"] for d in found] == [80, 60][: len(kept)]
+
+
+def test_the_median_confidence_is_the_middle_pixels_bucket():
+    assert lc.median_confidence([row(1, confidence=90, pixels=5), row(1, confidence=60, pixels=5)]) == 60
+    assert lc.median_confidence([row(1, confidence=90, pixels=6), row(1, confidence=60, pixels=4)]) == 90
+
+
 @pytest.mark.asyncio
 async def test_read_detections_end_to_end(bucket):
     bucket.add_run("20261201", [row(tile()), row(tile(1))])

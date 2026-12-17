@@ -82,7 +82,18 @@ pixels at least 50% confident (the Land Change page's default), of the selected 
 (**Select all change types** reads every change the map holds, including ones the list does
 not name),
 starting on or after the cutoff date. Neighbouring tiles that saw the same change type
-become one detection:
+become one detection, which is sent only if it meets the monitor's **Change confidence**:
+
+| Change confidence | Half of the change's pixels are at least |
+|---|---|
+| High (default) | 90% likely to have changed |
+| Medium | 80% |
+| Low | 50%, everything the Land Change page shows by default |
+
+The bar is on the median pixel because nearly every changed tile holds some very confident
+pixels: a bar on single pixels would keep almost every change. In four 10 × 10 km areas
+(Angola, Kenya, Peru, Ghana) High kept 34–59% of the changes Low finds and Medium 69–87%.
+A new level applies from the next run; events already sent stay.
 
 - **Outline:** its tiles, clipped to the area. Outlines are tile-sized; the GeoZarr map
   could sharpen them to 10 m pixels later.
@@ -92,7 +103,8 @@ become one detection:
   `change_date_precision` (`month` or `year`). They are sent as `ts_start`/`ts_end`, so
   the events look the same as a weekly monitor's.
 - **Details:** `post_change`, what it replaced (`pre_change`), `changed_pixels`, the area in
-  km², the highest confidence bucket and the run it came from.
+  km², the median confidence (`confidence_pct`), the highest one as `change_score_max_num`
+  (0–255) and the run it came from.
 
 Change types saved before the global map's names map onto them: `mining` is
 `new_mining_or_quarry`, `new_crop_field` is `new_agriculture`, and `water_expand` is

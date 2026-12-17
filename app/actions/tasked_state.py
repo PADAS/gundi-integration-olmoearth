@@ -53,6 +53,9 @@ class Job(BaseModel):
     # when to give up on the viewer link.
     viewer_publish_failed_at: Optional[datetime] = None
     include_thumbnails: bool = False
+    # The lowest median change confidence a monthly detection needs. Jobs saved
+    # before the setting existed have none and keep every change, as they did.
+    min_confidence_pct: Optional[int] = None
     result_id: Optional[str] = None
     status: JobStatus = JobStatus.PENDING
     offset: int = 0
