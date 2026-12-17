@@ -311,9 +311,21 @@ def _check_manifest(manifest) -> None:
     for name in files:
         if not _is_count(manifest["sizes"][name]):
             raise TypeError(f"the size of {name} is not a number")
-    pixel_area = manifest.get("pixel_area_sq_m", 100.0)
-    if isinstance(pixel_area, bool) or not isinstance(pixel_area, (int, float)) or pixel_area <= 0:
+    if pixel_area_sq_m(manifest) is None:
         raise TypeError("its pixel area is not a number")
+
+
+def pixel_area_sq_m(manifest: dict) -> Optional[float]:
+    """A pixel's area in square metres, or None if the manifest's is not a positive
+    number. The builder writes its numbers as text ("100.0"), so text counts too."""
+    value = manifest.get("pixel_area_sq_m", 100.0)
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        area = float(value)
+    except ValueError:
+        return None
+    return area if math.isfinite(area) and area > 0 else None
 
 
 async def get_run(http: httpx.AsyncClient, base_url: str, run_id: str) -> Optional[LandChangeRun]:
@@ -583,7 +595,7 @@ def detections_from_counts(
             and not (changes_since and row["start_from"] < changes_since)
         ):
             per_tile[row["post_change"]][tiles[row["cell_id"]]].append(row)
-    pixel_area = float(run.manifest.get("pixel_area_sq_m", 100.0))
+    pixel_area = pixel_area_sq_m(run.manifest)
     area_shape = shape(area)
     detections = []
     for change_type, by_tile in per_tile.items():
