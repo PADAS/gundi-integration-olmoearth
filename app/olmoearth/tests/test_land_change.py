@@ -73,7 +73,7 @@ class Bucket:
         data = parquet(list(rows))
         self.files[f"{run_id}/lcc_counts_v1/{name}"] = data
         self.files[f"{run_id}/lcc_counts_v1/manifest.json"] = json.dumps({
-            "run_date": run_date, "grid": grid, "pixel_area_sq_m": 100.0,
+            "run_date": run_date, "grid": grid, "pixel_area_sq_m": "100.0", "confidence_bucket_pct": "10",
             "bands": [{"levels": [12, 16], "partition_level": 7, "files": [name]}],
             "files": [name], "sizes": {name: len(data)},
         }).encode()
@@ -267,6 +267,34 @@ def test_changes_before_the_cutoff_are_left_out():
 def test_nothing_confident_enough_finds_nothing():
     area = area_over((0, 0))
     assert detections([row(tile(), confidence=40)], area) == []
+
+
+@pytest.mark.parametrize("bar, kept", [(90, []), (80, ["mixed"]), (50, ["mixed", "unsure"])])
+def test_a_change_is_kept_when_most_of_its_pixels_meet_the_bar(bar, kept):
+    area = area_over((0, 0), (2, 0))
+    rows = [
+        # A few very confident pixels do not lift a change whose bulk is less sure.
+        row(tile(), confidence=90, pixels=4),
+        row(tile(), confidence=80, pixels=6),
+        row(tile(2), confidence=90, pixels=1),
+        row(tile(2), confidence=60, pixels=9),
+    ]
+    found = lc.detections_from_counts(
+        rows, lc.tiles_in_area(area), area, RUN, ["mining"], min_confidence=bar
+    )
+    names = {f"{X}-{Y}": "mixed", f"{X + 2}-{Y}": "unsure"}
+    assert [names[d.id.rsplit(f"{LEVEL}-", 1)[1]] for d in found] == kept
+    for d in found:
+        # Its median confidence; the score still shows its most confident pixels.
+        assert d.properties["change_score_max_num"] == 230
+    assert [d.properties["confidence_pct"] for d in found] == [80, 60][: len(kept)]
+
+
+def test_the_median_confidence_is_the_middle_pixels_bucket():
+    # At an even split, half of the pixels meet the higher bucket.
+    assert lc.median_confidence([row(1, confidence=90, pixels=5), row(1, confidence=60, pixels=5)]) == 90
+    assert lc.median_confidence([row(1, confidence=90, pixels=4), row(1, confidence=60, pixels=6)]) == 60
+    assert lc.median_confidence([row(1, confidence=90, pixels=6), row(1, confidence=60, pixels=4)]) == 90
 
 
 @pytest.mark.asyncio

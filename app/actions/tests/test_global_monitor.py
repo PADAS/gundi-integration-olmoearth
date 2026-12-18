@@ -47,6 +47,7 @@ class Cdn:
         self.newest = RUN
         self.detections = {RUN: [], NEXT_RUN: []}
         self.reads = []
+        self.min_confidences = []
 
     def run(self, run_id):
         return land_change.LandChangeRun(
@@ -59,8 +60,11 @@ class Cdn:
             raise IntegrationConfigurationError(f"No land change run is published at {base_url}/.")
         return self.run(run_id)
 
-    async def read_detections(self, base_url, run, area, selected_types, changes_since=None):
+    async def read_detections(
+        self, base_url, run, area, selected_types, changes_since=None, min_confidence=50
+    ):
         self.reads.append(run.id)
+        self.min_confidences.append(min_confidence)
         wanted = land_change.wanted_change_types(selected_types)
         return [
             d for d in self.detections[run.id] if wanted is None or d.change_type in wanted
@@ -150,6 +154,9 @@ def test_form_offers_only_monthly_monitors():
     assert not hidden & set(schema.get("required", []))
     assert not hidden & set(ui) and not hidden & set(ui["ui:order"])
     assert set(ui["ui:order"]) - {"*"} <= set(schema["properties"])
+    confidence = schema["properties"]["change_confidence"]
+    assert confidence["default"] == "high"
+    assert "change_confidence" in ui["ui:order"]
     # A monitor saved with weekly settings still validates.
     saved = PullEventsConfig.parse_obj(
         {"area_of_interest": AREA, "project_id": RESULT, "cadence": "monthly"}
@@ -629,6 +636,29 @@ async def test_select_all_reads_every_type_the_map_holds(api, store, cdn):
     monitor = make_monitor(config, api, store)
     assert (await monitor.collect())["events_sent"] == 1
     assert monitor.state.jobs[0].selected_types == [land_change.EVERY_CHANGE_TYPE]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("level, pct", [(None, 90), ("high", 90), ("medium", 80), ("low", 50)])
+async def test_the_confidence_level_sets_the_bar_for_a_run(api, store, cdn, level, pct):
+    settings = {"area_of_interest": AREA}
+    if level:
+        settings["change_confidence"] = level
+    monitor = make_monitor(PullEventsConfig.parse_obj(settings), api, store)
+    await monitor.collect()
+    assert monitor.state.jobs[0].min_confidence_pct == pct
+    assert cdn.min_confidences == [pct]
+
+
+@pytest.mark.asyncio
+async def test_a_run_started_before_the_setting_keeps_every_change(config, api, store, cdn):
+    monitor = make_monitor(config, api, store)
+    await monitor.collect()
+    # As a job saved by an earlier version, which had no bar of its own.
+    monitor.state.jobs[0].min_confidence_pct = None
+    monitor._detections.clear()
+    await monitor._run_detections(monitor.state.jobs[0])
+    assert cdn.min_confidences[-1] == land_change.MIN_CONFIDENCE_PCT
 
 
 @pytest.mark.asyncio

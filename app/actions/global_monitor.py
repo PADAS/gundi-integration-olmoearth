@@ -147,6 +147,7 @@ class GlobalMonitor(Monitor):
                 include_thumbnails=self.config.include_thumbnails,
                 area_of_interest=self.config.area_of_interest,
                 changes_since=self.config.changes_since,
+                min_confidence_pct=self.config.confidence_pct,
                 result_id=run.id,
                 status=JobStatus.COLLECTING,
             )
@@ -199,6 +200,7 @@ class GlobalMonitor(Monitor):
                 job.area_of_interest or self.config.area_of_interest,
                 job.selected_types,
                 job.changes_since,
+                job.min_confidence_pct or land_change.MIN_CONFIDENCE_PCT,
             )
         return self._detections[job.result_id]
 
