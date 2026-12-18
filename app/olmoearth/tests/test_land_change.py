@@ -291,7 +291,9 @@ def test_a_change_is_kept_when_most_of_its_pixels_meet_the_bar(bar, kept):
 
 
 def test_the_median_confidence_is_the_middle_pixels_bucket():
-    assert lc.median_confidence([row(1, confidence=90, pixels=5), row(1, confidence=60, pixels=5)]) == 60
+    # At an even split, half of the pixels meet the higher bucket.
+    assert lc.median_confidence([row(1, confidence=90, pixels=5), row(1, confidence=60, pixels=5)]) == 90
+    assert lc.median_confidence([row(1, confidence=90, pixels=4), row(1, confidence=60, pixels=6)]) == 60
     assert lc.median_confidence([row(1, confidence=90, pixels=6), row(1, confidence=60, pixels=4)]) == 90
 
 

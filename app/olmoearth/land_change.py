@@ -570,13 +570,13 @@ def _components(cells: set[tuple[int, int]]) -> list[list[tuple[int, int]]]:
 
 
 def median_confidence(rows: list[dict]) -> int:
-    """The confidence bucket that the middle one of the rows' pixels falls in."""
+    """The highest confidence bucket that at least half of the rows' pixels reach."""
     rows = sorted(rows, key=lambda row: row["confidence_min"])
     half = sum(row["pixel_count"] for row in rows) / 2
     seen = 0
     for row in rows:
         seen += row["pixel_count"]
-        if seen >= half:
+        if seen > half:
             return row["confidence_min"]
     return rows[-1]["confidence_min"]
 
